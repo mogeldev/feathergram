@@ -1,0 +1,52 @@
+# tg-client
+
+A small, fast Telegram client for the desktop, written in Rust. It is one 10 MB program with no installer, no browser engine and almost no CPU use when idle.
+
+This is an unofficial app. It is not made or endorsed by Telegram.
+
+![The chat window, with made-up chats](docs/screenshot.png)
+
+## Compared with Telegram Desktop
+
+Measured on one Windows 11 PC against Telegram Desktop 7.5.4. Both were signed in and showing their start screen.
+
+| | tg-client | Telegram Desktop |
+|---|---|---|
+| Program size on disk | 9.7 MB | 279 MB |
+| Window appears | 0.19–0.25 s | 0.83–0.86 s |
+| Memory (Task Manager figure) | 40 MB | 216–243 MB |
+| CPU time to start up | about 0.2 s | about 2.2 s |
+
+Telegram Desktop does far more, and part of the difference pays for that. Opening chats with many photos raises memory use in both.
+
+## What it does
+
+- Log in by QR code or phone number, with two-step passwords
+- Read and send messages, reply, edit, delete and react
+- See photos in the chat, save files, and send files by dragging them in
+- Find chats, people and messages
+- Notifications that respect muted chats, and a tray icon (Windows only)
+- Keep the login encrypted on disk (Windows only)
+
+Not included: calls, stories, secret chats, stickers as pictures, custom emoji, video playback and creating groups.
+
+## Get started
+
+You need [Rust](https://rustup.rs) 1.95 or newer. On Windows you also need Microsoft's C++ Build Tools.
+
+```
+git clone https://github.com/mogeldev/tg-client
+cd tg-client
+cargo run --release
+```
+
+On Windows, clone into a folder with a short path. The linker fails on very long ones.
+
+The first start asks for a Telegram API key. Create one for free at <https://my.telegram.org/apps>, paste it in, then scan the QR code with your phone. The [user guide](docs/guide.md) has the details.
+
+Only Windows has been tested. The code has fallbacks for Linux and macOS, but nobody has built it there yet.
+
+## More
+
+- [User guide](docs/guide.md): every feature, where your data is, and fixes for common problems
+- [How it works](docs/architecture.md): for changing the code
