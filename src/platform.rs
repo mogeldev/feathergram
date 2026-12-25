@@ -24,6 +24,7 @@ mod windows {
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
 
     const APP_ID: &str = "TgClient";
 
@@ -147,6 +148,13 @@ mod windows {
             }
         }));
         Some(icon)
+    }
+
+    /// Lets the installer see that the app is running, see `AppMutex` in installer/feathergram.iss.
+    pub fn announce() {
+        let name: Vec<u16> = "Feathergram\0".encode_utf16().collect();
+        // SAFETY: the name is zero-terminated. Windows drops the mutex when the app ends.
+        unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     }
 
     /// Without this Windows would silently drop our notifications.

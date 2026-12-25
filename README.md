@@ -40,6 +40,12 @@ cargo run --release
 
 On Windows, clone into a folder with a short path. The linker fails on very long ones.
 
+To build a Windows installer, which also sets up the uninstaller, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run this after `cargo build --release`:
+
+```
+iscc installer\feathergram.iss
+```
+
 The first start asks for a Telegram API key. Create one for free at <https://my.telegram.org/apps>, paste it in, then scan the QR code with your phone. The [user guide](docs/guide.md) has the details.
 
 Only Windows has been tested. The code has fallbacks for Linux and macOS, but nobody has built it there yet.

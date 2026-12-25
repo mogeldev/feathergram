@@ -12,6 +12,14 @@ To use your phone number instead, choose **Use phone number instead** below the 
 
 The API key tells Telegram which app is connecting. Every app needs one, and the official apps have theirs built in. Keep `api_hash` private: it is tied to your account and can't be revoked.
 
+## Install and uninstall (Windows)
+
+Run `feathergram-setup.exe`. It installs for your Windows account only, needs no administrator, and adds Feathergram to the Start menu. If you used the app before, you stay logged in.
+
+To update, run a newer installer. To remove the app, use **Settings > Apps > Installed apps**. It asks whether to delete your login as well. If you want to end the session at Telegram too, choose **Log out** in the app first.
+
+If either says that Feathergram is running, right-click its icon next to the clock and choose **Quit**.
+
 ## Everyday use
 
 | To do this | Do that |

@@ -420,6 +420,8 @@ fn icon() -> (Vec<u8>, u32) {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    platform::announce();
     let (rgba, size) = icon();
     let window_icon = egui::IconData {
         rgba,
