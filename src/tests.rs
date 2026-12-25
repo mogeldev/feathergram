@@ -54,6 +54,8 @@ struct Driver {
     app: App,
     cmds: UnboundedReceiver<Cmd>,
     shapes: Vec<ClippedShape>,
+    /// What a screen reader is told, icons have no text to look for.
+    nodes: HashMap<String, Pos2>,
     /// When the last frame wants the next one.
     repaint_in: std::time::Duration,
 }
@@ -68,6 +70,7 @@ impl Driver {
             app,
             cmds,
             shapes: vec![],
+            nodes: HashMap::new(),
             repaint_in: std::time::Duration::ZERO,
         }
     }
@@ -78,6 +81,7 @@ impl Driver {
 
     fn frame(&mut self, events: Vec<Input>) {
         let ctx = self.app.ui.1.clone();
+        ctx.enable_accesskit();
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))),
             focused: true,
@@ -87,6 +91,14 @@ impl Driver {
         let mut output = ctx.run_ui(input, |ui| self.app.window_ui(ui));
         output.textures_delta.clear();
         self.shapes = output.shapes;
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        self.nodes.clear();
+        for (_, node) in nodes {
+            if let (Some(label), Some(b)) = (node.label(), node.bounds()) {
+                let center = Pos2::new((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+                self.nodes.insert(label.into(), center);
+            }
+        }
         self.repaint_in = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     }
 
@@ -111,7 +123,16 @@ impl Driver {
     fn click(&mut self, text: &str) {
         self.frame(vec![]);
         self.frame(vec![]);
-        let pos = self.find(text);
+        self.click_at(self.find(text));
+    }
+
+    fn click_icon(&mut self, name: &str) {
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self.click_at(self.nodes[name]);
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
         let button = |pressed| Input::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -124,9 +145,21 @@ impl Driver {
         self.frame(vec![]);
     }
 
+    /// Opens a message's menu, whose button only shows under the pointer.
+    fn menu(&mut self, message: &str) {
+        self.frame(vec![]);
+        let pos = self.find(message);
+        self.frame(vec![Input::PointerMoved(pos)]);
+        self.click("⋯");
+    }
+
     fn enter(&mut self, modifiers: Modifiers) {
+        self.key(Key::Enter, modifiers);
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
         self.frame(vec![Input::Key {
-            key: Key::Enter,
+            key,
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -145,6 +178,7 @@ impl Driver {
     fn with_chat(messages: Vec<Msg>) -> Self {
         let mut d = Driver::new();
         d.apply(Event::Chats(vec![chat(1, 100, 0), chat(2, 50, 0)], true));
+        d.key(Key::K, Modifiers::COMMAND);
         d.click("chat1");
         d.apply(Event::History {
             peer: user(1).id,
@@ -308,7 +342,9 @@ fn updates_keep_what_telegram_left_out() {
 fn open_type_and_send() {
     let mut d = Driver::new();
     d.apply(Event::Chats(vec![chat(1, 100, 3)], true));
-    d.click("chat1");
+    d.frame(vec![]);
+    d.find("3");
+    d.click("C");
     let sent = d.sent();
     assert!(matches!(
         sent[..],
@@ -322,6 +358,16 @@ fn open_type_and_send() {
     assert!(d.sent().is_empty());
     d.enter(Modifiers::NONE);
     assert!(matches!(&d.sent()[..], [Cmd::Send(_, m)] if *m == text("a\nb")));
+
+    d.frame(vec![]);
+    d.type_text("more");
+    d.apply(Event::Picked(user(1).id, vec!["a.txt".into()]));
+    d.click_icon("Send (Enter)");
+    let expected = Outgoing {
+        files: vec!["a.txt".into()],
+        ..text("more")
+    };
+    assert!(matches!(&d.sent()[..], [Cmd::Send(_, m)] if *m == expected));
 }
 
 #[test]
@@ -332,7 +378,7 @@ fn reply_edit_react_and_delete() {
     };
     let mut d = Driver::with_chat(vec![own.clone()]);
     d.type_text("draft");
-    d.click("⋯");
+    d.menu("mine");
     d.click("Edit");
     d.frame(vec![]);
     d.type_text("!");
@@ -341,25 +387,25 @@ fn reply_edit_react_and_delete() {
     let compose = |d: &Driver| d.app.account.threads[&user(1).id].compose.clone();
     assert_eq!(compose(&d), text("draft"), "the draft survives an edit");
 
-    d.click("⋯");
+    d.menu("mine");
     d.click("Reply");
     d.frame(vec![]);
     d.enter(Modifiers::NONE);
     let sent = d.sent();
     assert!(matches!(&sent[..], [Cmd::Send(_, m)] if m.reply_to == Some((8, "mine".into()))));
 
-    d.click("⋯");
+    d.menu("mine");
     d.click("🔥");
     assert!(matches!(&d.sent()[..], [Cmd::React(_, 8, Some(e))] if e == "🔥"));
 
-    d.click("⋯");
+    d.menu("mine");
     d.click("Delete");
     assert!(d.sent().is_empty(), "asks first");
     d.frame(vec![]);
     d.find("Delete this message for everyone?");
     d.click("Cancel");
     assert!(d.sent().is_empty());
-    d.click("⋯");
+    d.menu("mine");
     d.click("Delete");
     d.click("Delete");
     assert!(matches!(d.sent()[..], [Cmd::Delete(_, 8)]));
@@ -368,6 +414,7 @@ fn reply_edit_react_and_delete() {
 #[test]
 fn search_people_and_messages() {
     let mut d = Driver::with_chat(vec![msg(1, "hello")]);
+    d.key(Key::K, Modifiers::COMMAND);
     d.click("Find a chat or person");
     d.type_text("CHAT2");
     d.frame(vec![]);
@@ -381,11 +428,13 @@ fn search_people_and_messages() {
     d.click("New Person @new");
     assert!(matches!(&d.sent()[..], [Cmd::Load { peer, .. }] if *peer == user(9)));
 
+    assert!(!d.app.account.finding, "the names close again");
+
+    d.click_icon("Search in this chat (Ctrl+F)");
     assert!(
         d.find("Search in this chat").y < 30.0,
         "the header is a slim bar"
     );
-    d.click("Search in this chat");
     d.type_text("word");
     d.enter(Modifiers::NONE);
     assert!(matches!(&d.sent()[..], [Cmd::SearchChat(p, q)] if *p == user(9) && q == "word"));
@@ -396,6 +445,11 @@ fn search_people_and_messages() {
     d.find("a word");
     d.click("Close search");
     assert!(d.app.account.results.is_none());
+    d.key(Key::F, Modifiers::COMMAND);
+    d.type_text("typed right away");
+    assert_eq!(d.app.account.query, "typed right away");
+    d.key(Key::Escape, Modifiers::NONE);
+    assert!(!d.app.account.searching);
 }
 
 #[test]
@@ -405,10 +459,10 @@ fn links_open_and_logout_forgets_everything() {
         ..msg(1, "a.b/xyz")
     };
     let mut d = Driver::with_chat(vec![link]);
-    d.click("⋯");
+    d.menu("a.b/xyz");
     d.frame(vec![]);
     d.find("Open https://a.b/real");
-    d.click("Menu");
+    d.click_icon("Menu");
     d.click("Log out");
     assert!(d.sent().is_empty(), "asks first");
     d.click("Log out");
@@ -437,4 +491,27 @@ fn idle_costs_nothing() {
         d.frame(vec![]);
         assert!(!d.repaint_in.is_zero());
     }
+}
+
+#[test]
+fn circles_show_initials() {
+    let initials = ["Anna Müller", "rust", "日本語チャット", "Мама 🎄", "🎄", ""].map(ui::initials);
+    assert_eq!(initials, ["AM", "R", "日", "М", "🎄", ""]);
+}
+
+#[test]
+fn one_time_below_messages_sent_together() {
+    let at = |id, time: &str| Msg {
+        time: time.into(),
+        ..msg(id, &format!("text{id}"))
+    };
+    let mut d = Driver::with_chat(vec![at(1, "09:38"), at(2, "09:38"), at(3, "09:41")]);
+    d.frame(vec![]);
+    d.frame(vec![]);
+    let times = d
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "09:38"));
+    assert_eq!(times.count(), 1);
+    assert!((d.find("text2").y..d.find("text3").y).contains(&d.find("09:38").y));
 }

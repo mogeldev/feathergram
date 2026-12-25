@@ -44,8 +44,11 @@ struct Account {
     default_mute: HashMap<Scope, i32>,
     threads: HashMap<PeerId, Thread>,
     open: Option<(PeerRef, String)>,
+    /// The list of names is open instead of the slim bar.
+    finding: bool,
     filter: String,
     people: Vec<Chat>,
+    searching: bool,
     query: String,
     results: Option<Vec<Msg>>,
     /// Of the open chat only; `None` while loading.
@@ -125,6 +128,18 @@ impl Account {
         self.chats.iter_mut().find(|c| c.peer.id == peer)
     }
 
+    fn stop_finding(&mut self) {
+        self.finding = false;
+        self.filter.clear();
+        self.people.clear();
+    }
+
+    fn stop_searching(&mut self) {
+        self.searching = false;
+        self.query.clear();
+        self.results = None;
+    }
+
     fn sort_chats(&mut self) {
         self.chats
             .sort_by_key(|c| std::cmp::Reverse((c.pinned, c.date)));
@@ -141,6 +156,7 @@ impl Account {
 
 impl App {
     fn new(ui: Ui, cmd: UnboundedSender<Cmd>, events: Receiver<Event>) -> Self {
+        ui::style(&ui.1);
         App {
             ui,
             cmd,
@@ -165,8 +181,8 @@ impl App {
         let account = &mut self.account;
         account.open = Some((peer, name));
         account.photos.clear();
-        account.query.clear();
-        account.results = None;
+        account.stop_finding();
+        account.stop_searching();
         account.focus_composer = true;
         account.threads.entry(peer.id).or_default().loading = true;
         self.send(Cmd::Load { peer, before: 0 });
@@ -291,6 +307,14 @@ impl App {
                     msg.reactions = new;
                 }
             }
+            Event::Picked(peer, files) => {
+                let picked = Outgoing {
+                    files,
+                    ..Default::default()
+                };
+                account.threads.entry(peer).or_default().restore(picked);
+                account.focus_composer = true;
+            }
             Event::Sent(peer) => {
                 let thread = account.threads.entry(peer).or_default();
                 thread.sending = thread.sending.saturating_sub(1);
@@ -370,19 +394,32 @@ impl eframe::App for App {
     }
 }
 
-/// A white paper plane on a blue disc, as RGBA pixels and their side length.
+/// A light feather on a violet disc, as RGBA pixels and their side length.
 fn icon() -> (Vec<u8>, u32) {
-    const SIZE: i32 = 32;
-    let pixel = |i: i32| {
-        let (x, y) = (i % SIZE - SIZE / 2, i / SIZE - SIZE / 2);
-        let plane = (-8..=8).contains(&x) && y.abs() * 2 <= 8 - x && (y != 0 || x > 0);
-        match (plane, x * x + y * y <= 15 * 15) {
-            (true, _) => [255; 4],
-            (_, true) => [40, 140, 210, 255],
-            _ => [0; 4],
-        }
+    const SIZE: u32 = 32;
+    let disc = |x: f32, y: f32| x.hypot(y) < 0.98;
+    let feather = |x: f32, y: f32| {
+        // Along the feather, which points to the top right, and across it.
+        let (along, across) = ((x - y) * 0.707, (x + y) * 0.707);
+        let bow = 1.0 - ((along - 0.15) / 0.62).powi(2);
+        let vane = bow > 0.0 && across.abs() < 0.32 * bow.sqrt();
+        let shaft = across.abs() < 0.045 && (-0.8..0.45).contains(&along);
+        let notch = across > 0.0 && (-0.02..0.07).contains(&(along - across));
+        if vane { !shaft && !notch } else { shaft }
     };
-    ((0..SIZE * SIZE).flat_map(pixel).collect(), SIZE as u32)
+    let pixel = |i: u32| {
+        // How much of the pixel a shape covers, for smooth edges.
+        let cover = |shape: &dyn Fn(f32, f32) -> bool| {
+            let at = |pixel, sub| ((pixel * 4 + sub) as f32 + 0.5) / (SIZE * 2) as f32 - 1.0;
+            let inside = |s: &u32| shape(at(i % SIZE, s % 4), at(i / SIZE, s / 4));
+            (0..16).filter(inside).count() as f32 / 16.0
+        };
+        let light = cover(&feather);
+        let mix = |dark: f32, bright: f32| (dark + (bright - dark) * light) as u8;
+        let alpha = (cover(&disc) * 255.0) as u8;
+        [mix(83.0, 255.0), mix(74.0, 255.0), mix(183.0, 255.0), alpha]
+    };
+    ((0..SIZE * SIZE).flat_map(pixel).collect(), SIZE)
 }
 
 fn main() -> eframe::Result {

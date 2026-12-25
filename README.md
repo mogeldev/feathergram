@@ -23,7 +23,7 @@ Telegram Desktop does far more, and part of the difference pays for that. Openin
 
 - Log in by QR code or phone number, with two-step passwords
 - Read and send messages, reply, edit, delete and react
-- See photos in the chat, save files, and send files by dragging them in
+- See photos in the chat, save files, and send files
 - Find chats, people and messages
 - Notifications that respect muted chats, and a tray icon (Windows only)
 - Keep the login encrypted on disk (Windows only)

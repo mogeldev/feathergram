@@ -78,6 +78,7 @@ pub enum Event {
     /// `true` on the last page.
     Chats(Vec<Chat>, bool),
     Open(PeerRef, String),
+    Picked(PeerId, Vec<PathBuf>),
     Unread(PeerId, i32),
     ReadByThem(PeerId, i32),
     Mute(PeerId, Option<i32>),

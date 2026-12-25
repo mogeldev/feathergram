@@ -17,7 +17,7 @@ window  ◄─ Event ─  Telegram thread
 | `src/ui.rs` | Draws the window and turns clicks into `Cmd`s |
 | `src/backend.rs` | Login, updates, sending, downloads |
 | `src/vault.rs` | The saved login |
-| `src/platform.rs` | Windows encryption, notifications and tray, with stand-ins for other systems |
+| `src/platform.rs` | Windows encryption, notifications, tray and file dialog, with stand-ins for other systems |
 | `src/tests.rs` | Tests that drive the window with fake clicks and typing |
 
 ## Decisions worth knowing

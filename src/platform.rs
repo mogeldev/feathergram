@@ -6,7 +6,7 @@ pub use windows::*;
 #[cfg(windows)]
 mod windows {
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
@@ -85,6 +85,15 @@ mod windows {
         // Explorer wants the quotes around the path only.
         let argument = format!("/select,\"{}\"", path.display());
         let _ = Command::new("explorer").raw_arg(argument).spawn();
+    }
+
+    pub fn pick_files(on_pick: impl FnOnce(Vec<PathBuf>) + Send + 'static) {
+        // The dialog blocks until it is closed.
+        thread::spawn(move || {
+            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                on_pick(files);
+            }
+        });
     }
 
     pub fn show_window(ctx: &Context) {
@@ -176,7 +185,7 @@ mod windows {
 #[cfg(not(windows))]
 mod other {
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use eframe::egui::{Context, ViewportCommand};
@@ -199,6 +208,8 @@ mod other {
             .arg(path.parent().unwrap_or(path))
             .spawn();
     }
+
+    pub fn pick_files(_: impl FnOnce(Vec<PathBuf>) + Send + 'static) {}
 
     pub fn show_window(ctx: &Context) {
         ctx.send_viewport_cmd(ViewportCommand::Focus);

@@ -16,20 +16,22 @@ The API key tells Telegram which app is connecting. Every app needs one, and the
 
 | To do this | Do that |
 |---|---|
-| Find a chat | Type in the box at the top left |
+| See the names of your chats | Hover over a circle, or click the magnifier at the top left (Ctrl+K) |
+| Find a chat | Click the same magnifier and type; Esc closes the list |
 | Find a new person | Type a name or @username there and press Enter |
-| Search in a chat | Use the box at the top right of the chat |
-| Send a message | Press Enter; Shift+Enter starts a new line |
-| Send files | Drag them into the window, add a caption if you like, press Enter |
-| Reply, react, copy, edit or delete | Click **⋯** on the message |
+| Search in a chat | Click the magnifier at the top right (Ctrl+F) |
+| Send a message | Press Enter or click the arrow; Shift+Enter starts a new line |
+| Send files | Click the paper clip (Windows only) or drag them into the window, add a caption if you like, press Enter |
+| Reply, react, copy, edit or delete | Point at the message and click **⋯** next to it |
 | Add to or take back a reaction | Click it below the message |
 | Save a photo | Click **⋯**, then **Save to Downloads** |
 | Save another file | Click its **Save** button |
-| Log out or quit | Click **Menu** at the top left |
+| Log out or quit | Click the three lines at the bottom left |
 
 Good to know:
 
 - One tick means sent, two ticks mean read.
+- Messages sent within the same minute share one time below the last of them.
 - Deleting removes the message for everyone. The app asks first.
 - You can only edit messages without formatting such as bold text, because editing would remove it.
 - JPEG and PNG pictures up to 10 MB are sent as photos. Everything else is sent as a file.

@@ -3,18 +3,51 @@
 use std::sync::Arc;
 
 use eframe::egui::emath::GuiRounding;
-use eframe::egui::text::{LayoutJob, TextFormat};
+use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Color32, CursorIcon, Frame, Key, KeyboardShortcut, Label,
-    Layout, Modifiers, OpenUrl, Panel, RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle,
-    TextureHandle,
+    self, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key,
+    KeyboardShortcut, Label, Layout, Margin, Modifiers, OpenUrl, Panel, Popup, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, TextureHandle, Vec2,
 };
 use grammers_session::types::PeerRef;
 use qrcodegen::QrCode;
 
-use crate::backend::{Chat, Cmd, Msg, Step};
+use crate::backend::{Chat, Cmd, Event, Msg, Step};
 use crate::{App, Screen, platform};
+
+const RAIL: Color32 = Color32::from_rgb(0x14, 0x13, 0x1B);
+const BACKGROUND: Color32 = Color32::from_rgb(0x1B, 0x1A, 0x24);
+const FIELD: Color32 = Color32::from_rgb(0x2A, 0x28, 0x38);
+const BUTTON: Color32 = Color32::from_rgb(0x3A, 0x37, 0x4E);
+const BUBBLE: Color32 = Color32::from_rgb(0x3C, 0x34, 0x89);
+const ACCENT: Color32 = Color32::from_rgb(0xAF, 0xA9, 0xEC);
+const TEXT: Color32 = Color32::from_rgb(0xE6, 0xE4, 0xF0);
+const WEAK: Color32 = Color32::from_rgb(0xA5, 0xA1, 0xBA);
+/// Background and text of the circles that stand for chats.
+const CIRCLES: [(Color32, Color32); 6] = [
+    (Color32::from_rgb(0x7F, 0x77, 0xDD), RAIL),
+    (
+        Color32::from_rgb(0x71, 0x2B, 0x13),
+        Color32::from_rgb(0xF5, 0xC4, 0xB3),
+    ),
+    (
+        Color32::from_rgb(0x08, 0x50, 0x41),
+        Color32::from_rgb(0x9F, 0xE1, 0xCB),
+    ),
+    (
+        Color32::from_rgb(0x63, 0x38, 0x06),
+        Color32::from_rgb(0xFA, 0xC7, 0x75),
+    ),
+    (
+        Color32::from_rgb(0x72, 0x24, 0x3E),
+        Color32::from_rgb(0xF4, 0xC0, 0xD1),
+    ),
+    (
+        Color32::from_rgb(0x0C, 0x44, 0x7C),
+        Color32::from_rgb(0xB5, 0xD4, 0xF4),
+    ),
+];
 
 const EMOJI: [&str; 8] = ["👍", "❤", "🔥", "🎉", "😂", "😮", "😢", "👎"];
 
@@ -25,6 +58,45 @@ enum Action {
     Delete(i32),
     Do(Cmd),
     Open(String),
+}
+
+pub fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        for (kind, size) in [
+            (TextStyle::Small, 11.0),
+            (TextStyle::Body, 14.0),
+            (TextStyle::Button, 14.0),
+        ] {
+            style.text_styles.insert(kind, FontId::proportional(size));
+        }
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        let visuals = &mut style.visuals;
+        visuals.panel_fill = BACKGROUND;
+        visuals.window_fill = FIELD;
+        visuals.window_stroke = Stroke::new(1.0, BUTTON);
+        visuals.extreme_bg_color = FIELD;
+        visuals.hyperlink_color = ACCENT;
+        visuals.weak_text_color = Some(WEAK);
+        visuals.selection.bg_fill = Color32::from_rgb(0x53, 0x4A, 0xB7);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        let widgets = &mut visuals.widgets;
+        widgets.noninteractive.fg_stroke.color = TEXT;
+        widgets.inactive.fg_stroke.color = TEXT;
+        widgets.inactive.weak_bg_fill = BUTTON;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+        ] {
+            state.corner_radius = 8.into();
+        }
+        // Also marks what the keyboard is on.
+        widgets.hovered.weak_bg_fill = BUTTON;
+        widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        widgets.active.weak_bg_fill = BUBBLE;
+    });
 }
 
 impl App {
@@ -154,40 +226,73 @@ impl App {
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui) {
-        const ROW: f32 = 32.0;
+        let find = Id::unique("find");
         let account = &mut self.account;
         let mut clicked = None;
         let mut cmd = None;
-        Panel::left("chats").default_size(240.0).show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.menu_button("Menu", |ui| {
-                    if ui.button("Log out").clicked() {
-                        let question =
-                            "Log out on this computer? You will need your phone to log in again.";
-                        self.confirm = Some((question, "Log out", Cmd::LogOut));
-                    }
-                    if ui.button("Quit").clicked() {
-                        platform::quit(ui.ctx());
-                    }
+        let mut start = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
+        if account.finding && ui.input(|i| i.key_pressed(Key::Escape)) {
+            account.stop_finding();
+        }
+        let wide = account.finding;
+        let frame = Frame::new()
+            .fill(RAIL)
+            .inner_margin(Margin::symmetric(6, 10));
+        let panel = Panel::left("chats")
+            .resizable(false)
+            .show_separator_line(false);
+        let panel = panel.exact_size(if wide { 280.0 } else { 64.0 });
+        panel.frame(frame).show(ui, |ui| {
+            let menu = Panel::bottom("menu").show_separator_line(false);
+            menu.frame(Frame::NONE).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(6.0);
+                    let button = icon_button(ui, Icon::Menu, "Menu");
+                    Popup::menu(&button).show(|ui| {
+                        if ui.button("Log out").clicked() {
+                            let question =
+                                "Log out on this computer? You will need your phone to log in again.";
+                            self.confirm = Some((question, "Log out", Cmd::LogOut));
+                        }
+                        if ui.button("Quit").clicked() {
+                            platform::quit(ui.ctx());
+                        }
+                    });
                 });
-                let edit = ui.add(
-                    TextEdit::singleline(&mut account.filter)
-                        .hint_text("Find a chat or person")
-                        .desired_width(f32::INFINITY),
-                );
-                if edit.changed() {
-                    account.people.clear();
-                }
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                if edit.lost_focus() && enter && !account.filter.trim().is_empty() {
+            });
+            if wide {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, "Close").clicked() {
+                            account.stop_finding();
+                        }
+                        let edit = ui.add(
+                            TextEdit::singleline(&mut account.filter)
+                                .id(find)
+                                .hint_text("Find a chat or person")
+                                .margin(Margin::symmetric(10, 6))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if edit.changed() {
+                            account.people.clear();
+                        }
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        if edit.lost_focus() && enter && !account.filter.trim().is_empty() {
+                            cmd = Some(Cmd::FindPeople(account.filter.trim().into()));
+                        }
+                    });
+                });
+                if !account.filter.trim().is_empty()
+                    && ui.button("Search all of Telegram").clicked()
+                {
                     cmd = Some(Cmd::FindPeople(account.filter.trim().into()));
                 }
-            });
-            if !account.filter.trim().is_empty() && ui.button("Search all of Telegram").clicked() {
-                cmd = Some(Cmd::FindPeople(account.filter.trim().into()));
+            } else {
+                ui.vertical_centered(|ui| {
+                    start |= icon_button(ui, Icon::Search, "Find a chat or person (Ctrl+K)").clicked();
+                });
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             let filter = account.filter.trim().to_lowercase();
             let mut rows: Vec<&Chat> = account.chats.iter().collect();
@@ -195,23 +300,20 @@ impl App {
             let new = |p: &&Chat| !account.chats.iter().any(|c| c.peer.id == p.peer.id);
             rows.extend(account.people.iter().filter(new));
             let open = account.open.as_ref().map(|(peer, _)| peer.id);
+            ui.spacing_mut().item_spacing.y = 0.0;
             let list = ScrollArea::vertical().auto_shrink(false);
             list.show_rows(ui, ROW, rows.len(), |ui, range| {
                 for chat in &rows[range] {
-                    let unread = match chat.unread {
-                        0 => String::new(),
-                        n => n.to_string(),
-                    };
-                    let row = Button::selectable(open == Some(chat.peer.id), &chat.name)
-                        .right_text(RichText::new(unread).strong())
-                        .truncate()
-                        .min_size(egui::vec2(ui.available_width(), ROW));
-                    if ui.add(row).clicked() {
+                    if chat_row(ui, chat, open == Some(chat.peer.id), wide).clicked() {
                         clicked = Some((chat.peer, chat.name.clone()));
                     }
                 }
             });
         });
+        if start {
+            account.finding = true;
+            ui.memory_mut(|m| m.request_focus(find));
+        }
         if let Some(cmd) = cmd {
             self.send(cmd);
         }
@@ -245,12 +347,26 @@ impl App {
         let thread = account.threads.entry(peer.id).or_default();
         let photos = &mut account.photos;
         let mut show = |ui: &mut egui::Ui, msgs: &[Msg], actions: &mut Vec<Action>| {
-            for msg in msgs {
-                let photo = photos.get(&msg.id).cloned();
-                if message_ui(ui, peer, msg, msg.id <= read_by_them, &photo, actions) {
-                    photos.insert(msg.id, None);
+            let read = |m: &Msg| m.id <= read_by_them;
+            let from_same = |a: &Msg, b: &Msg| (a.out, &a.sender) == (b.out, &b.sender);
+            column(ui, |ui| {
+                for (i, msg) in msgs.iter().enumerate() {
+                    if let Some(sender) = &msg.sender
+                        && (i == 0 || !from_same(&msgs[i - 1], msg))
+                    {
+                        ui.colored_label(ACCENT, sender);
+                    }
+                    // One time below messages that came right after each other.
+                    let last = msgs.get(i + 1).is_none_or(|next| {
+                        !from_same(next, msg) || next.time != msg.time || read(next) != read(msg)
+                    });
+                    let state = last.then(|| read(msg));
+                    let photo = photos.get(&msg.id).cloned();
+                    if message_ui(ui, peer, msg, state, &photo, actions) {
+                        photos.insert(msg.id, None);
+                    }
                 }
-            }
+            });
         };
         CentralPanel::default().show(ui, |ui| {
             if let Some(results) = &account.results {
@@ -267,13 +383,15 @@ impl App {
                 .auto_shrink(false)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    if thread.loading {
-                        ui.weak("Loading…");
-                    } else if !thread.complete && ui.button("Load older messages").clicked() {
-                        thread.loading = true;
-                        let before = thread.msgs.first().map_or(0, |m| m.id);
-                        actions.push(Action::Do(Cmd::Load { peer, before }));
-                    }
+                    ui.vertical_centered(|ui| {
+                        if thread.loading {
+                            ui.weak("Loading…");
+                        } else if !thread.complete && ui.button("Load older messages").clicked() {
+                            thread.loading = true;
+                            let before = thread.msgs.first().map_or(0, |m| m.id);
+                            actions.push(Action::Do(Cmd::Load { peer, before }));
+                        }
+                    });
                     show(ui, &thread.msgs, &mut actions);
                     thread.height = ui.min_rect().height();
                     if let Some(before) = thread.height_before.take() {
@@ -322,19 +440,35 @@ impl App {
         name: &str,
         actions: &mut Vec<Action>,
     ) {
+        let search = Id::unique("search");
         let account = &mut self.account;
-        Panel::top("header").show(ui, |ui| {
-            ui.add_space(4.0);
+        let mut start = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+        if account.searching && ui.input(|i| i.key_pressed(Key::Escape)) {
+            account.stop_searching();
+        }
+        let frame = Frame::new().inner_margin(Margin::symmetric(16, 8));
+        let panel = Panel::top("header").show_separator_line(false);
+        panel.frame(frame).show(ui, |ui| {
+            let title = Label::new(RichText::new(name).size(16.0).strong()).truncate();
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if account.results.is_some() && ui.button("Close search").clicked() {
-                        account.results = None;
-                        account.query.clear();
+                    let right = ui.max_rect().right();
+                    if !account.searching {
+                        start |=
+                            icon_button(ui, Icon::Search, "Search in this chat (Ctrl+F)").clicked();
+                        // As much room on the left keeps the name in the middle.
+                        let mut rest = ui.available_rect_before_wrap();
+                        rest.min.x += right - rest.max.x;
+                        ui.put(rest, title);
+                        return;
                     }
+                    let close = ui.button("Close search").clicked();
                     let edit = ui.add(
                         TextEdit::singleline(&mut account.query)
+                            .id(search)
                             .hint_text("Search in this chat")
-                            .desired_width(150.0),
+                            .margin(Margin::symmetric(10, 5))
+                            .desired_width(160.0),
                     );
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     if edit.lost_focus() && enter && !account.query.trim().is_empty() {
@@ -344,16 +478,21 @@ impl App {
                     if let Some(results) = &account.results {
                         ui.weak(format!("{} found", results.len()));
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(name).strong()).truncate());
-                    });
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(title));
+                    if close {
+                        account.stop_searching();
+                    }
                 });
             });
-            ui.add_space(4.0);
         });
+        if start {
+            account.searching = true;
+            ui.memory_mut(|m| m.request_focus(search));
+        }
     }
 
     fn composer_ui(&mut self, ui: &mut egui::Ui, peer: PeerRef, actions: &mut Vec<Action>) {
+        let events = self.ui.clone();
         let account = &mut self.account;
         let thread = account.threads.entry(peer.id).or_default();
         let dropped: Vec<_> = ui.input(|i| {
@@ -365,8 +504,11 @@ impl App {
             thread.compose.files.extend(files);
             account.focus_composer = true;
         }
-        Panel::bottom("composer").show(ui, |ui| {
-            ui.add_space(4.0);
+        let frame = Frame::new().inner_margin(Margin::symmetric(0, 12));
+        let panel = Panel::bottom("composer").show_separator_line(false);
+        let field = Frame::new().fill(FIELD).corner_radius(12);
+        let field = field.inner_margin(Margin::symmetric(12, 6));
+        let content = |ui: &mut egui::Ui| {
             if ui.input(|i| !i.raw.hovered_files.is_empty()) {
                 ui.strong("Drop files here to send them");
             }
@@ -385,7 +527,9 @@ impl App {
                 let mut cancel = false;
                 ui.horizontal(|ui| {
                     cancel = ui.small_button("Cancel").clicked();
-                    ui.add(Label::new(RichText::new(format!("Reply to: {snippet}")).weak()).truncate());
+                    ui.add(
+                        Label::new(RichText::new(format!("Reply to: {snippet}")).weak()).truncate(),
+                    );
                 });
                 if cancel {
                     thread.compose.reply_to = None;
@@ -400,14 +544,26 @@ impl App {
                 };
                 !ui.horizontal(remove).inner
             });
-            let edit = ui.add(
-                TextEdit::multiline(&mut thread.compose.text)
+            let editing = thread.compose.edit.is_some();
+            let row = |ui: &mut egui::Ui| {
+                let send = icon_button(ui, Icon::Send, "Send (Enter)").clicked();
+                if cfg!(windows)
+                    && !editing
+                    && icon_button(ui, Icon::Attach, "Attach files").clicked()
+                {
+                    platform::pick_files(move |files| events.send(Event::Picked(peer.id, files)));
+                }
+                let edit = TextEdit::multiline(&mut thread.compose.text)
                     .id_salt(peer.id)
-                    .hint_text("Message (Enter sends, Shift+Enter adds a line)")
+                    .hint_text("Message")
+                    .frame(Frame::NONE)
                     .desired_rows(1)
                     .desired_width(f32::INFINITY)
-                    .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
-            );
+                    .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+                (ui.add(edit), send)
+            };
+            let row = ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), row));
+            let (edit, send) = row.inner.inner;
             if std::mem::take(&mut account.focus_composer) {
                 edit.request_focus();
             }
@@ -418,7 +574,8 @@ impl App {
             });
             let compose = &thread.compose;
             let something = !compose.text.trim().is_empty() || !compose.files.is_empty();
-            if edit.has_focus() && enter && something {
+            if something && (send || (edit.has_focus() && enter)) {
+                account.focus_composer = true;
                 thread.sending += 1;
                 let message = std::mem::take(&mut thread.compose);
                 if message.edit.is_some() {
@@ -426,9 +583,150 @@ impl App {
                 }
                 actions.push(Action::Do(Cmd::Send(peer, message)));
             }
-            ui.add_space(4.0);
-        });
+        };
+        panel
+            .frame(frame)
+            .show(ui, |ui| column(ui, |ui| field.show(ui, content)));
     }
+}
+
+enum Icon {
+    Search,
+    Close,
+    Menu,
+    Attach,
+    Send,
+}
+
+/// `name` tells people and screen readers what the icon does.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, name: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name));
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 8, BUTTON);
+    }
+    let color = if matches!(icon, Icon::Send) {
+        ACCENT
+    } else {
+        TEXT
+    };
+    let stroke = Stroke::new(1.6, color);
+    let line = |points: &[[f32; 2]]| {
+        let points = points.iter().map(|p| rect.center() + Vec2::from(*p));
+        painter.line(points.collect(), stroke);
+    };
+    match icon {
+        Icon::Search => {
+            painter.circle_stroke(rect.center() - Vec2::splat(1.5), 5.5, stroke);
+            line(&[[2.5, 2.5], [7.0, 7.0]]);
+        }
+        Icon::Close => {
+            line(&[[-5.0, -5.0], [5.0, 5.0]]);
+            line(&[[-5.0, 5.0], [5.0, -5.0]]);
+        }
+        Icon::Menu => {
+            for y in [-5.0, 0.0, 5.0] {
+                line(&[[-7.0, y], [7.0, y]]);
+            }
+        }
+        Icon::Attach => line(&[
+            [4.5, -3.0],
+            [4.5, 3.5],
+            [3.0, 6.5],
+            [0.0, 7.7],
+            [-3.0, 6.5],
+            [-4.5, 3.5],
+            [-4.5, -4.0],
+            [-3.5, -6.5],
+            [-1.4, -7.5],
+            [0.7, -6.5],
+            [1.7, -4.0],
+            [1.7, 2.5],
+            [0.0, 4.2],
+            [-1.7, 2.5],
+            [-1.7, -3.0],
+        ]),
+        Icon::Send => {
+            line(&[[0.0, 7.0], [0.0, -7.0]]);
+            line(&[[-5.5, -1.5], [0.0, -7.0], [5.5, -1.5]]);
+        }
+    }
+    response.on_hover_text(name)
+}
+
+/// Keeps lines short enough to read in wide windows.
+fn column<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let mut rect = ui.available_rect_before_wrap();
+    let side = ((rect.width() - 680.0) / 2.0).max(16.0);
+    rect.min.x += side;
+    rect.max.x -= side;
+    let builder = egui::UiBuilder::new().max_rect(rect);
+    ui.scope_builder(builder, content).inner
+}
+
+pub fn initials(name: &str) -> String {
+    let words = name.split_whitespace();
+    let letters = words.filter_map(|word| word.chars().find(|c| c.is_alphanumeric()));
+    let initials: String = letters.take(2).flat_map(char::to_uppercase).collect();
+    match initials.is_empty() {
+        true => name.chars().take(1).collect(),
+        false => initials,
+    }
+}
+
+const ROW: f32 = 52.0;
+
+/// A circle with the initials, and the name next to it if there is room.
+fn chat_row(ui: &mut egui::Ui, chat: &Chat, open: bool, wide: bool) -> Response {
+    let size = egui::vec2(ui.available_width(), ROW);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        let label = match chat.unread {
+            0 => chat.name.clone(),
+            n => format!("{}, {n} unread", chat.name),
+        };
+        egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, open, label)
+    });
+    let painter = ui.painter();
+    if response.hovered() || (open && wide) {
+        painter.rect_filled(rect, 10, FIELD);
+    }
+    let center = rect.left_center() + egui::vec2(ROW / 2.0, 0.0);
+    let id = chat.peer.id.bare_id().unwrap_or(0);
+    let (fill, text) = CIRCLES[id.unsigned_abs() as usize % CIRCLES.len()];
+    painter.circle_filled(center, 19.0, fill);
+    if open || response.has_focus() {
+        painter.circle_stroke(center, 22.0, Stroke::new(2.0, ACCENT));
+    }
+    let (middle, font) = (Align2::CENTER_CENTER, FontId::proportional(14.0));
+    painter.text(center, middle, initials(&chat.name), font.clone(), text);
+    if chat.unread > 0 {
+        let count = match chat.unread {
+            100.. => "99+".into(),
+            n => n.to_string(),
+        };
+        let count = painter.layout_no_wrap(count, FontId::proportional(11.0), RAIL);
+        let size = egui::vec2((count.size().x + 8.0).max(16.0), 16.0);
+        let badge = Rect::from_center_size(center + egui::vec2(15.0, -15.0), size);
+        // The outline separates it from the circle.
+        painter.rect_filled(badge.expand(2.0), 10, RAIL);
+        painter.rect_filled(badge, 8, ACCENT);
+        painter.galley(badge.center() - count.size() / 2.0, count, RAIL);
+    }
+    if !wide {
+        return response.on_hover_text(&chat.name);
+    }
+    let left = rect.left() + ROW + 4.0;
+    let mut name = LayoutJob::simple_singleline(chat.name.clone(), font, TEXT);
+    name.wrap = TextWrapping::truncate_at_width(rect.right() - 8.0 - left);
+    let name = painter.layout_job(name);
+    painter.galley(
+        egui::pos2(left, rect.center().y - name.size().y / 2.0),
+        name,
+        TEXT,
+    );
+    response
 }
 
 /// Always dark on white with a four module margin, scanners need both.
@@ -450,36 +748,31 @@ fn qr_ui(ui: &mut egui::Ui, code: &QrCode) {
     }
 }
 
-/// Returns whether the photo should start loading.
+/// `read` is `None` if the time stands below a later message. Returns whether the photo should start loading.
 fn message_ui(
     ui: &mut egui::Ui,
     peer: PeerRef,
     msg: &Msg,
-    read: bool,
+    read: Option<bool>,
     photo: &Option<Option<TextureHandle>>,
     actions: &mut Vec<Action>,
 ) -> bool {
-    let (align, fill, color) = if msg.out {
-        let selection = ui.visuals().selection;
-        (Align::Max, selection.bg_fill, selection.stroke.color)
-    } else {
-        let visuals = ui.visuals();
-        (
-            Align::Min,
-            visuals.faint_bg_color,
-            visuals.strong_text_color(),
-        )
+    let (align, color) = match msg.out {
+        true => (Align::Max, Color32::WHITE),
+        false => (Align::Min, TEXT),
+    };
+    let frame = match msg.out {
+        true => Frame::new()
+            .fill(BUBBLE)
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(12, 8)),
+        false => Frame::NONE,
     };
     let mut load_photo = false;
     ui.push_id(msg.id, |ui| {
         ui.with_layout(Layout::top_down(align), |ui| {
-            ui.set_max_width(ui.available_width() * 0.98);
-            let frame = Frame::new().fill(fill).corner_radius(8).inner_margin(8);
-            frame.show(ui, |ui| {
-                ui.set_max_width(ui.available_width() * 0.75);
-                if let Some(sender) = &msg.sender {
-                    ui.colored_label(ui.visuals().hyperlink_color, sender);
-                }
+            let content = frame.show(ui, |ui| {
+                ui.set_max_width(ui.available_width() * 0.8);
                 if let Some(quote) = &msg.quote {
                     let quote = RichText::new(format!("» {quote}")).italics().color(color);
                     ui.add(Label::new(quote).truncate());
@@ -530,25 +823,40 @@ fn message_ui(
                         }
                     });
                 }
-                ui.horizontal(|ui| {
-                    let time = RichText::new(&msg.time).small().color(color);
-                    // The row runs right to left in our own bubbles.
-                    if msg.out {
-                        ui.menu_button("⋯", |ui| menu_ui(ui, peer, msg, actions));
-                        let (ticks, meaning) = if read {
-                            ("✓✓", "Read")
-                        } else {
-                            ("✓", "Sent")
-                        };
-                        ui.label(RichText::new(ticks).small().color(color))
-                            .on_hover_text(meaning);
-                        ui.label(time);
-                    } else {
-                        ui.label(time);
-                        ui.menu_button("⋯", |ui| menu_ui(ui, peer, msg, actions));
-                    }
-                });
             });
+            let rect = content.response.rect;
+            // Next to the message, where it takes no room from the text.
+            let x = match msg.out {
+                true => rect.left() - 32.0,
+                false => rect.right() + 4.0,
+            };
+            let area = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(28.0, 22.0));
+            let button = ui.interact(area, ui.scope_id().with("menu"), Sense::click());
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, "Message menu")
+            });
+            let open = Popup::menu(&button).show(|ui| menu_ui(ui, peer, msg, actions));
+            let used = open.is_some() || button.hovered() || button.has_focus();
+            let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
+            if used || ui.rect_contains_pointer(row) {
+                let painter = ui.painter();
+                painter.rect_filled(area, 8, if used { BUTTON } else { FIELD });
+                let font = FontId::proportional(16.0);
+                painter.text(area.center(), Align2::CENTER_CENTER, "⋯", font, TEXT);
+            }
+            if let Some(read) = read {
+                let (ticks, meaning) = match (msg.out, read) {
+                    (false, _) => ("", ""),
+                    (_, true) => ("  ✓✓", "Read"),
+                    (_, false) => ("  ✓", "Sent"),
+                };
+                let time = RichText::new(format!("{}{ticks}", msg.time)).small().weak();
+                let time = ui.label(time);
+                if msg.out {
+                    time.on_hover_text(meaning);
+                }
+                ui.add_space(8.0);
+            }
         });
     });
     load_photo
