@@ -17,7 +17,9 @@ window  ◄─ Event ─  Telegram thread
 | `src/ui.rs` | Draws the window and turns clicks into `Cmd`s |
 | `src/backend.rs` | Login, updates, sending, downloads |
 | `src/vault.rs` | The saved login |
-| `src/platform.rs` | Windows encryption, notifications, tray and file dialog, with stand-ins for other systems |
+| `src/markup.rs` | Turns `**bold**` and the like into Telegram's formatting and back |
+| `src/voice.rs` | Decodes voice messages |
+| `src/platform.rs` | Windows encryption, notifications, tray, sound, start with Windows and file dialog, with stand-ins for other systems |
 | `src/tests.rs` | Tests that drive the window with fake clicks and typing |
 
 ## Decisions worth knowing
@@ -35,7 +37,9 @@ window  ◄─ Event ─  Telegram thread
 Search the code for `shortcut:` to find them:
 
 - Every loaded message is laid out on each redraw. Very long scrollbacks may get slow.
-- Photos stay in memory until you leave the chat.
+- Photos stay in memory until you leave the chat, profile pictures until you log out.
+- A forum shows its first 100 topics.
+- Voice messages play from the start, without pausing.
 
 ## Tests
 

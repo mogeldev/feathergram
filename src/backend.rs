@@ -5,9 +5,9 @@ use std::sync::{Arc, mpsc::Sender};
 use std::time::Duration;
 use std::{fs, future, io, thread};
 
-use eframe::egui::{ColorImage, Context};
+use eframe::egui::{Color32, ColorImage, Context};
 use grammers_client::client::PasswordToken;
-use grammers_client::media::{Media, PhotoSize};
+use grammers_client::media::{ChatPhoto, Document, Downloadable, Media, PhotoSize};
 use grammers_client::message::{InputMessage, InputReactions, Message};
 use grammers_client::peer::{Peer, User};
 use grammers_client::sender::SenderPoolFatHandle;
@@ -21,12 +21,18 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 use tokio::time::sleep;
 
+use crate::markup::{self, Style};
 use crate::vault::{self, Vault};
+use crate::voice::{self, Sound};
 
 pub const PAGE: usize = 50;
 const RETRY: Duration = Duration::from_secs(5);
 /// Telegram recompresses photos and refuses bigger ones, those go out as files.
 const MAX_PHOTO: u64 = 10_000_000;
+/// Of anything we show or play, bigger files can still be saved.
+const MAX_SHOWN: usize = 20_000_000;
+/// Longest side of a picture on screen, more would only cost memory.
+const LARGE: u32 = 2560;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,11 +45,21 @@ pub enum Step {
     Password(String),
 }
 
+/// A chat and the topic in it, 0 if the chat has none.
+pub type Place = (PeerId, i32);
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Attachment {
+    File(PathBuf),
+    /// From the clipboard, never written to disk.
+    Picture(Arc<ColorImage>),
+}
+
 /// What is in the text box: a new message, a reply or an edit.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Outgoing {
     pub text: String,
-    pub files: Vec<PathBuf>,
+    pub files: Vec<Attachment>,
     /// Message id and a snippet of it.
     pub reply_to: Option<(i32, String)>,
     pub edit: Option<i32>,
@@ -55,16 +71,39 @@ pub enum Cmd {
     /// `before` is a message id, 0 for the latest page.
     Load {
         peer: PeerRef,
+        topic: i32,
         before: i32,
     },
-    Read(PeerRef),
-    Send(PeerRef, Outgoing),
+    /// The messages around this one.
+    Around(PeerRef, i32, i32),
+    /// Up to this message id, which only topics need.
+    Read(PeerRef, i32, i32),
+    Send(PeerRef, i32, Outgoing),
+    Forward {
+        from: PeerRef,
+        id: i32,
+        to: PeerRef,
+        name: String,
+    },
+    Draft(PeerRef, i32, String),
+    Mute(PeerRef, bool),
+    Pin(PeerRef, bool),
+    Archive(PeerRef, bool),
+    Topics(PeerRef),
+    Info(PeerRef),
+    /// No options take the vote back.
+    Vote(PeerRef, i32, Vec<Vec<u8>>),
+    /// The id of the picture, for the chat list.
+    Avatar(PeerRef, i64),
+    /// A picture in full size.
+    View(i32, Picture),
+    Voice(i32, Box<Media>),
     Delete(PeerRef, i32),
     /// `None` takes the reaction back.
     React(PeerRef, i32, Option<String>),
     SearchChat(PeerRef, String),
     FindPeople(String),
-    Photo(PeerId, i32, PhotoSize),
+    Photo(PeerId, i32, Picture),
     Save(Box<Media>, String),
     LogOut,
 }
@@ -77,25 +116,39 @@ pub enum Event {
     Saved(Result<PathBuf, String>),
     /// `true` on the last page.
     Chats(Vec<Chat>, bool),
-    Open(PeerRef, String),
-    Picked(PeerId, Vec<PathBuf>),
+    /// Chat, name and topic, from a notification.
+    Open(PeerRef, String, i32),
+    Picked(Place, Vec<PathBuf>),
     Unread(PeerId, i32),
     ReadByThem(PeerId, i32),
     Mute(PeerId, Option<i32>),
     DefaultMute(Scope, i32),
     History {
-        peer: PeerId,
+        place: Place,
         before: i32,
         page: Vec<Msg>,
     },
-    HistoryFailed(PeerId, String),
+    HistoryFailed(Place, String),
+    /// The messages around the one with this id.
+    Around(PeerId, i32, Vec<Msg>),
     New(Chat, Msg),
     Edited(PeerId, Msg),
     Deleted(Option<PeerId>, Vec<i32>),
     /// `true` if Telegram left out which reactions are ours.
     Reactions(PeerId, i32, Vec<Reaction>, bool),
-    Sent(PeerId),
-    SendFailed(PeerId, Outgoing, String),
+    Sent(Place),
+    SendFailed(Place, Outgoing, String),
+    Forwarded(String),
+    Draft(Place, String),
+    Pinned(PeerId, bool),
+    Archived(PeerId, bool),
+    Folders(Vec<Folder>),
+    Topics(PeerId, Vec<Topic>),
+    Info(PeerId, Info),
+    Poll(i64, Box<tl::types::PollResults>),
+    Avatar(PeerId, ColorImage),
+    View(i32, Option<ColorImage>),
+    Voice(i32, Result<Sound, String>),
     Found(PeerId, Vec<Msg>),
     People(Vec<Chat>),
     Photo(PeerId, i32, Option<ColorImage>),
@@ -120,6 +173,124 @@ pub struct Chat {
     pub read_by_them: i32,
     /// Unix time, `None` follows the default of the scope.
     pub mute_until: Option<i32>,
+    pub archived: bool,
+    pub contact: bool,
+    pub bot: bool,
+    /// Split into topics.
+    pub forum: bool,
+    /// Id of the last message and what it says.
+    pub last: (i32, String),
+    pub draft: String,
+    pub avatar: Option<i64>,
+}
+
+/// One of the user's own chat folders.
+#[derive(Default)]
+pub struct Folder {
+    pub name: String,
+    pub include: Vec<PeerId>,
+    pub exclude: Vec<PeerId>,
+    pub contacts: bool,
+    pub strangers: bool,
+    pub groups: bool,
+    pub channels: bool,
+    pub bots: bool,
+    pub no_muted: bool,
+    pub no_read: bool,
+    pub no_archived: bool,
+}
+
+impl Folder {
+    pub fn contains(&self, chat: &Chat, muted: bool) -> bool {
+        let kind = match chat.scope {
+            Scope::Channels => self.channels,
+            Scope::Groups => self.groups,
+            Scope::Users if chat.bot => self.bots,
+            Scope::Users if chat.contact => self.contacts,
+            Scope::Users => self.strangers,
+        };
+        let hidden = self.no_muted && muted
+            || self.no_read && chat.unread == 0
+            || self.no_archived && chat.archived;
+        !self.exclude.contains(&chat.peer.id)
+            && (self.include.contains(&chat.peer.id) || kind && !hidden)
+    }
+}
+
+pub struct Topic {
+    pub id: i32,
+    pub name: String,
+    pub pinned: bool,
+    pub unread: i32,
+    pub date: i64,
+    pub last: String,
+    pub draft: String,
+}
+
+pub struct Info {
+    pub about: String,
+    /// Username, phone number, number of members.
+    pub facts: Vec<String>,
+    pub members: Vec<Chat>,
+}
+
+#[derive(Clone)]
+pub enum Picture {
+    Size(PhotoSize),
+    File(Box<Media>),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Answer {
+    pub text: String,
+    pub option: Vec<u8>,
+    pub voters: i32,
+    pub mine: bool,
+    pub correct: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Poll {
+    pub id: i64,
+    pub question: String,
+    pub answers: Vec<Answer>,
+    pub total: i32,
+    pub multiple: bool,
+    pub quiz: bool,
+    pub closed: bool,
+    /// Everybody can see who voted for what.
+    pub public: bool,
+    pub can_undo: bool,
+}
+
+impl Poll {
+    pub fn voted(&self) -> bool {
+        self.answers.iter().any(|a| a.mine)
+    }
+
+    pub fn update(&mut self, results: &tl::types::PollResults) {
+        self.total = results.total_voters.unwrap_or(self.total);
+        for tl::enums::PollAnswerVoters::Voters(new) in results.results.iter().flatten() {
+            for answer in self.answers.iter_mut().filter(|a| a.option == new.option) {
+                answer.voters = new.voters.unwrap_or(answer.voters);
+                // Updates for everybody don't say what we chose.
+                if !results.min {
+                    answer.mine = new.chosen;
+                    answer.correct = new.correct;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Text,
+    Photo,
+    Sticker,
+    File,
+    /// With its length in seconds.
+    Voice(i32),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -132,6 +303,8 @@ pub struct Reaction {
 #[derive(Clone)]
 pub struct Msg {
     pub id: i32,
+    pub topic: i32,
+    pub kind: Kind,
     pub out: bool,
     pub silent: bool,
     pub sender: Option<String>,
@@ -140,10 +313,17 @@ pub struct Msg {
     pub text: String,
     /// Byte ranges of `text`.
     pub links: Vec<(Range<usize>, String)>,
-    /// Bold and the like would be lost by editing, which only sends plain text.
-    pub formatted: bool,
-    pub quote: Option<String>,
-    pub photo: Option<(PhotoSize, [f32; 2])>,
+    pub styles: Vec<(Range<usize>, Style)>,
+    /// The text to edit, with signs for bold and the like. `None` if that would lose formatting.
+    pub source: Option<String>,
+    /// The message this one replies to.
+    pub quote: Option<(i32, String)>,
+    /// "Forwarded", with a name if Telegram gives one.
+    pub forwarded: Option<String>,
+    pub photo: Option<(Picture, [f32; 2])>,
+    /// For looking at it in full size.
+    pub large: Option<Picture>,
+    pub poll: Option<Poll>,
     /// What to download and under which name.
     pub file: Option<(Box<Media>, String)>,
     pub reactions: Vec<Reaction>,
@@ -161,6 +341,15 @@ impl Msg {
         match line.char_indices().nth(80) {
             Some((end, _)) => format!("{}…", &line[..end]),
             None => line.to_string(),
+        }
+    }
+
+    /// For the chat list.
+    pub fn preview(&self) -> String {
+        match &self.sender {
+            _ if self.out => format!("You: {}", self.snippet()),
+            Some(sender) => format!("{sender}: {}", self.snippet()),
+            None => self.snippet(),
         }
     }
 }
@@ -473,14 +662,15 @@ async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
     let me = Peer::User(client.get_me().await?);
     handle.session.cache_peer(PeerInfo::from(&me)).await?;
     ui.send(Event::Ready);
+    let my_id = me.id();
 
     let mut updates = client.stream_updates(updates, Default::default()).await?;
     tokio::spawn({
-        let ui = ui.clone();
+        let (client, ui) = (client.clone(), ui.clone());
         async move {
             loop {
                 match updates.next().await {
-                    Ok(update) => on_update(update, &ui).await,
+                    Ok(update) => on_update(update, &client, &ui, me.id()).await,
                     Err(e) => {
                         ui.error(e);
                         sleep(RETRY).await;
@@ -490,14 +680,15 @@ async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
         }
     });
     tokio::spawn(load_chats(client.clone(), ui.clone()));
+    tokio::spawn(load_folders(client.clone(), ui.clone(), my_id));
 
     // One task sends all text, so messages arrive in the order they were typed.
-    let (outbox, mut queue) = unbounded_channel::<(PeerRef, Outgoing)>();
+    let (outbox, mut queue) = unbounded_channel::<(PeerRef, i32, Outgoing)>();
     tokio::spawn({
         let (client, ui) = (client.clone(), ui.clone());
         async move {
-            while let Some((peer, message)) = queue.recv().await {
-                deliver(&client, &ui, peer, message).await;
+            while let Some((peer, topic, message)) = queue.recv().await {
+                deliver(&client, &ui, peer, topic, message).await;
             }
         }
     });
@@ -505,7 +696,9 @@ async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
     while let Some(cmd) = cmds.recv().await {
         let (client, ui) = (client.clone(), ui.clone());
         match cmd {
-            Cmd::Send(peer, message) if message.files.is_empty() => outbox.send((peer, message))?,
+            Cmd::Send(peer, topic, message) if message.files.is_empty() => {
+                outbox.send((peer, topic, message))?
+            }
             Cmd::LogOut => match client.sign_out().await {
                 Ok(_) => {
                     fs::remove_file(&login_file)?;
@@ -534,16 +727,163 @@ async fn perform(
 ) -> Result<(), Error> {
     match cmd {
         Cmd::Input(_) | Cmd::LogOut => {}
-        Cmd::Send(peer, message) => deliver(client, ui, peer, message).await,
-        Cmd::Read(peer) => client.mark_as_read(peer).await?,
-        Cmd::Load { peer, before } => ui.send(match history(client, peer, before).await {
-            Ok(page) => Event::History {
-                peer: peer.id,
-                before,
-                page,
-            },
-            Err(e) => Event::HistoryFailed(peer.id, e.to_string()),
-        }),
+        Cmd::Send(peer, topic, message) => deliver(client, ui, peer, topic, message).await,
+        Cmd::Read(peer, 0, _) => client.mark_as_read(peer).await?,
+        Cmd::Read(peer, topic, read_max_id) => {
+            let peer = peer.into();
+            let request = tl::functions::messages::ReadDiscussion {
+                peer,
+                msg_id: topic,
+                read_max_id,
+            };
+            client.invoke(&request).await?;
+        }
+        Cmd::Load {
+            peer,
+            topic,
+            before,
+        } => {
+            let place = (peer.id, topic);
+            ui.send(match history(client, peer, topic, before).await {
+                Ok(page) => Event::History {
+                    place,
+                    before,
+                    page,
+                },
+                Err(e) => Event::HistoryFailed(place, e.to_string()),
+            });
+        }
+        Cmd::Around(peer, topic, id) => {
+            let newer = PAGE as i32 / 2;
+            let messages = raw_page(client, peer, topic, id, -newer).await?;
+            let mut page = page(client, peer, &messages).await?;
+            page.sort_by_key(|m| m.id);
+            if page.iter().all(|m| m.id != id) {
+                return Err("That message no longer exists".into());
+            }
+            ui.send(Event::Around(peer.id, id, page));
+        }
+        Cmd::Forward { from, id, to, name } => {
+            let sent = client.forward_messages(to, &[id], from).await?;
+            for message in sent.iter().flatten() {
+                on_message(message, ui).await;
+            }
+            ui.send(Event::Forwarded(name));
+        }
+        Cmd::Draft(peer, topic, text) => {
+            let (message, entities) = markup::parse(&text);
+            client
+                .invoke(&tl::functions::messages::SaveDraft {
+                    no_webpage: false,
+                    invert_media: false,
+                    reply_to: (topic != 0).then(|| {
+                        tl::types::InputReplyToMessage {
+                            reply_to_msg_id: topic,
+                            top_msg_id: Some(topic),
+                            reply_to_peer_id: None,
+                            quote_text: None,
+                            quote_entities: None,
+                            quote_offset: None,
+                            monoforum_peer_id: None,
+                            todo_item_id: None,
+                            poll_option: None,
+                            quote_rich: None,
+                        }
+                        .into()
+                    }),
+                    peer: peer.into(),
+                    message,
+                    entities: Some(entities).filter(|e| !e.is_empty()),
+                    media: None,
+                    effect: None,
+                    suggested_post: None,
+                    rich_message: None,
+                })
+                .await?;
+        }
+        Cmd::Mute(peer, on) => {
+            let notify = || {
+                let peer = peer.into();
+                tl::types::InputNotifyPeer { peer }.into()
+            };
+            let request = tl::functions::account::GetNotifySettings { peer: notify() };
+            // Whatever is left out goes back to its default, such as the sound.
+            let tl::enums::PeerNotifySettings::Settings(old) = client.invoke(&request).await?;
+            let mute_until = Some(if on { i32::MAX } else { 0 });
+            let settings = tl::types::InputPeerNotifySettings {
+                show_previews: old.show_previews,
+                silent: old.silent,
+                mute_until,
+                sound: old.other_sound,
+                stories_muted: old.stories_muted,
+                stories_hide_sender: old.stories_hide_sender,
+                stories_sound: old.stories_other_sound,
+            };
+            client
+                .invoke(&tl::functions::account::UpdateNotifySettings {
+                    peer: notify(),
+                    settings: settings.into(),
+                })
+                .await?;
+            ui.send(Event::Mute(peer.id, mute_until));
+        }
+        Cmd::Pin(peer, pinned) => {
+            let dialog = tl::types::InputDialogPeer { peer: peer.into() }.into();
+            let request = tl::functions::messages::ToggleDialogPin {
+                pinned,
+                peer: dialog,
+            };
+            client.invoke(&request).await?;
+            ui.send(Event::Pinned(peer.id, pinned));
+        }
+        Cmd::Archive(peer, archived) => {
+            let folder = tl::types::InputFolderPeer {
+                peer: peer.into(),
+                folder_id: archived as i32,
+            };
+            let folder_peers = vec![folder.into()];
+            let request = tl::functions::folders::EditPeerFolders { folder_peers };
+            client.invoke(&request).await?;
+            ui.send(Event::Archived(peer.id, archived));
+        }
+        Cmd::Topics(peer) => ui.send(Event::Topics(peer.id, topics(client, peer).await?)),
+        Cmd::Info(peer) => ui.send(Event::Info(peer.id, info(client, peer).await?)),
+        Cmd::Vote(peer, id, options) => {
+            let request = tl::functions::messages::SendVote {
+                peer: peer.into(),
+                msg_id: id,
+                options,
+            };
+            client.invoke(&request).await?;
+            refresh(client, ui, peer, id).await?;
+        }
+        Cmd::Avatar(peer, photo_id) => {
+            let location = tl::types::InputPeerPhotoFileLocation {
+                big: false,
+                peer: peer.into(),
+                photo_id,
+            };
+            let raw = location.into();
+            // The chat list works without it, no need to bother anybody with an error.
+            if let Ok(image) = load_picture(client, &ChatPhoto { raw }, 64).await {
+                ui.send(Event::Avatar(peer.id, image));
+            }
+        }
+        Cmd::View(id, picture) => {
+            let image = picture.load(client).await;
+            if let Err(e) = &image {
+                ui.error(format!("Photo not loaded: {e}"));
+            }
+            ui.send(Event::View(id, image.ok()));
+        }
+        Cmd::Voice(id, media) => {
+            let sound = async {
+                let bytes = download(client, &*media).await?;
+                tokio::task::spawn_blocking(move || voice::decode(&bytes)).await?
+            };
+            let sound = sound.await.map_err(|e| e.to_string());
+            ui.send(Event::Voice(id, sound));
+        }
         Cmd::Delete(peer, id) => {
             client.delete_messages(peer, &[id]).await?;
             let channel = is_channel(peer.id).then_some(peer.id);
@@ -589,7 +929,7 @@ async fn perform(
             ui.send(Event::People(people));
         }
         Cmd::Photo(peer, id, size) => {
-            let image = load_photo(client, &size).await;
+            let image = size.load(client).await;
             if let Err(e) = &image {
                 ui.error(format!("Photo not loaded: {e}"));
             }
@@ -624,10 +964,11 @@ async fn perform(
 }
 
 /// Sends or edits; whatever did not go out returns to the text box.
-async fn deliver(client: &Client, ui: &Ui, peer: PeerRef, mut message: Outgoing) {
-    let event = match try_deliver(client, ui, peer, &mut message).await {
-        Ok(()) => Event::Sent(peer.id),
-        Err(e) => Event::SendFailed(peer.id, message, e.to_string()),
+async fn deliver(client: &Client, ui: &Ui, peer: PeerRef, topic: i32, mut message: Outgoing) {
+    let place = (peer.id, topic);
+    let event = match try_deliver(client, ui, peer, topic, &mut message).await {
+        Ok(()) => Event::Sent(place),
+        Err(e) => Event::SendFailed(place, message, e.to_string()),
     };
     ui.send(event);
 }
@@ -636,10 +977,15 @@ async fn try_deliver(
     client: &Client,
     ui: &Ui,
     peer: PeerRef,
+    topic: i32,
     message: &mut Outgoing,
 ) -> Result<(), Error> {
+    let text = |message: &Outgoing| {
+        let (text, entities) = markup::parse(message.text.trim());
+        InputMessage::new().text(text).fmt_entities(entities)
+    };
     if let Some(id) = message.edit {
-        return match client.edit_message(peer, id, message.text.as_str()).await {
+        return match client.edit_message(peer, id, text(message)).await {
             // The edit itself worked, failing to show it must not bring the text back.
             Ok(()) => {
                 if let Err(e) = refresh(client, ui, peer, id).await {
@@ -652,19 +998,35 @@ async fn try_deliver(
         };
     }
     loop {
-        let mut input = InputMessage::new()
-            .text(message.text.as_str())
-            .reply_to(message.reply_to.as_ref().map(|(id, _)| *id));
-        if let Some(path) = message.files.first() {
-            let file = client
-                .upload_file(path)
-                .await
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            input = if is_photo(path) {
-                input.photo(file)
-            } else {
-                input.document(file)
-            };
+        let reply = message.reply_to.as_ref().map(|(id, _)| *id);
+        // Messages without a reply belong to the topic "General", which has the id 1.
+        let reply = reply.or((topic > 1).then_some(topic));
+        let mut input = text(message).reply_to(reply).clear_draft(true);
+        match message.files.first() {
+            Some(Attachment::File(path)) => {
+                let file = client
+                    .upload_file(path)
+                    .await
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                input = if is_photo(path) {
+                    input.photo(file)
+                } else {
+                    input.document(file)
+                };
+            }
+            Some(Attachment::Picture(image)) => {
+                let image = image.clone();
+                let png = tokio::task::spawn_blocking(move || png(&image)).await??;
+                let small = png.len() as u64 <= MAX_PHOTO;
+                let (size, name) = (png.len(), "picture.png".into());
+                let file = client.upload_stream(&mut &png[..], size, name).await?;
+                input = if small {
+                    input.photo(file)
+                } else {
+                    input.document(file)
+                };
+            }
+            None => {}
         }
         let sent = client.send_message(peer, input).await?;
         on_message(&sent, ui).await;
@@ -693,26 +1055,143 @@ async fn refresh(client: &Client, ui: &Ui, peer: PeerRef, id: i32) -> Result<(),
     Ok(())
 }
 
-async fn load_photo(client: &Client, size: &PhotoSize) -> Result<ColorImage, Error> {
-    let mut download = client.iter_download(size);
+impl Picture {
+    async fn load(&self, client: &Client) -> Result<ColorImage, Error> {
+        match self {
+            Picture::Size(size) => load_picture(client, size, LARGE).await,
+            Picture::File(media) => load_picture(client, &**media, LARGE).await,
+        }
+    }
+}
+
+async fn download(client: &Client, file: &impl Downloadable) -> Result<Vec<u8>, Error> {
+    let mut download = client.iter_download(file);
     let mut bytes = Vec::new();
     while let Some(chunk) = download.next().await? {
         bytes.extend(chunk);
-        if bytes.len() as u64 > MAX_PHOTO {
+        if bytes.len() > MAX_SHOWN {
             return Err("too large".into());
         }
     }
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)?.to_rgb8();
-    let size = [image.width() as usize, image.height() as usize];
-    Ok(ColorImage::from_rgb(size, &image))
+    Ok(bytes)
 }
 
-async fn history(client: &Client, peer: PeerRef, before: i32) -> Result<Vec<Msg>, InvocationError> {
+async fn load_picture(
+    client: &Client,
+    file: &impl Downloadable,
+    longest: u32,
+) -> Result<ColorImage, Error> {
+    let bytes = download(client, file).await?;
+    tokio::task::spawn_blocking(move || decode(&bytes, longest)).await?
+}
+
+fn decode(bytes: &[u8], longest: u32) -> Result<ColorImage, Error> {
+    let mut reader = image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format()?;
+    // A small file can claim to be a huge picture.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 << 20);
+    reader.limits(limits);
+    let mut image = reader.decode()?;
+    if image.width().max(image.height()) > longest {
+        image = image.thumbnail(longest, longest);
+    }
+    let image = image.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(ColorImage::from_rgba_unmultiplied(size, &image))
+}
+
+fn png(image: &ColorImage) -> Result<Vec<u8>, Error> {
+    let [width, height] = image.resolution();
+    let pixels = image
+        .pixels()
+        .iter()
+        .flat_map(Color32::to_srgba_unmultiplied);
+    let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels.collect());
+    let mut png = io::Cursor::new(Vec::new());
+    let image = image.ok_or("broken picture")?;
+    image.write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
+}
+
+async fn history(
+    client: &Client,
+    peer: PeerRef,
+    topic: i32,
+    before: i32,
+) -> Result<Vec<Msg>, InvocationError> {
+    if topic != 0 {
+        return page(
+            client,
+            peer,
+            &raw_page(client, peer, topic, before, 0).await?,
+        )
+        .await;
+    }
     let mut iter = client.iter_messages(peer).offset_id(before).limit(PAGE);
     let mut messages = Vec::with_capacity(PAGE);
     while let Some(message) = iter.next().await? {
         messages.push(message);
     }
+    page(client, peer, &messages).await
+}
+
+/// Messages before `offset_id`, a negative `add_offset` includes that many from there on.
+async fn raw_page(
+    client: &Client,
+    peer: PeerRef,
+    topic: i32,
+    offset_id: i32,
+    add_offset: i32,
+) -> Result<Vec<Message>, InvocationError> {
+    use tl::enums::messages::Messages;
+    let limit = PAGE as i32;
+    let raw = if topic == 0 {
+        let request = tl::functions::messages::GetHistory {
+            peer: peer.into(),
+            offset_id,
+            offset_date: 0,
+            add_offset,
+            limit,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        };
+        client.invoke(&request).await?
+    } else {
+        let request = tl::functions::messages::GetReplies {
+            peer: peer.into(),
+            msg_id: topic,
+            offset_id,
+            offset_date: 0,
+            add_offset,
+            limit,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        };
+        client.invoke(&request).await?
+    };
+    let raw = match raw {
+        Messages::Messages(m) => m.messages,
+        Messages::Slice(m) => m.messages,
+        Messages::ChannelMessages(m) => m.messages,
+        Messages::NotModified(_) => vec![],
+    };
+    if raw.is_empty() {
+        return Ok(vec![]);
+    }
+    // The library can't attach the senders to raw messages, so it has to fetch them itself.
+    let ids: Vec<i32> = raw.iter().map(|m| m.id()).collect();
+    let messages = client.get_messages_by_id(peer, &ids).await?;
+    Ok(messages.into_iter().flatten().collect())
+}
+
+/// Adds what the replies on this page answer to.
+async fn page(
+    client: &Client,
+    peer: PeerRef,
+    messages: &[Message],
+) -> Result<Vec<Msg>, InvocationError> {
     let mut page: Vec<Msg> = messages.iter().map(to_msg).collect();
 
     let mut snippets: HashMap<i32, String> = page.iter().map(|m| (m.id, m.snippet())).collect();
@@ -725,13 +1204,141 @@ async fn history(client: &Client, peer: PeerRef, before: i32) -> Result<Vec<Msg>
             snippets.extend(message.map(|m| (m.id(), to_msg(&m).snippet())));
         }
     }
-    for (msg, message) in page.iter_mut().zip(&messages) {
+    for (msg, message) in page.iter_mut().zip(messages) {
         msg.quote = replies_to(message).map(|id| {
             let snippet = snippets.get(&id).cloned();
-            snippet.unwrap_or("Deleted message".into())
+            (id, snippet.unwrap_or("Deleted message".into()))
         });
     }
     Ok(page)
+}
+
+fn is_forum(peer: Option<&Peer>) -> bool {
+    matches!(peer, Some(Peer::Group(group)) if matches!(&group.raw, tl::enums::Chat::Channel(c) if c.forum))
+}
+
+/// Which topic a message is in, 0 outside of forums.
+fn topic_of(message: &Message) -> i32 {
+    if !is_forum(message.peer()) {
+        return 0;
+    }
+    if let Some(tl::enums::MessageAction::TopicCreate(_)) = message.action() {
+        return message.id();
+    }
+    match message.reply_header() {
+        Some(tl::enums::MessageReplyHeader::Header(h)) if h.forum_topic => {
+            h.reply_to_top_id.or(h.reply_to_msg_id).unwrap_or(1)
+        }
+        _ => 1,
+    }
+}
+
+fn draft(draft: &tl::enums::DraftMessage) -> String {
+    match draft {
+        tl::enums::DraftMessage::Message(d) => {
+            let entities = d.entities.as_deref().unwrap_or_default();
+            markup::unparse(&d.message, entities).unwrap_or(d.message.clone())
+        }
+        tl::enums::DraftMessage::Empty(_) => String::new(),
+    }
+}
+
+// shortcut: only the first 100 topics, load more pages if somebody is in a bigger forum
+async fn topics(client: &Client, peer: PeerRef) -> Result<Vec<Topic>, Error> {
+    let request = tl::functions::messages::GetForumTopics {
+        peer: peer.into(),
+        q: None,
+        offset_date: 0,
+        offset_id: 0,
+        offset_topic: 0,
+        limit: 100,
+    };
+    let tl::enums::messages::ForumTopics::Topics(found) = client.invoke(&request).await?;
+    let last = |id| {
+        found.messages.iter().find_map(|m| match m {
+            tl::enums::Message::Message(m) if m.id == id => Some((m.date, m.message.clone())),
+            _ => None,
+        })
+    };
+    let topics = found.topics.iter().filter_map(|topic| match topic {
+        tl::enums::ForumTopic::Topic(t) if !t.hidden => {
+            let (date, text) = last(t.top_message).unwrap_or((t.date, String::new()));
+            Some(Topic {
+                id: t.id,
+                name: t.title.clone(),
+                pinned: t.pinned,
+                unread: t.unread_count,
+                date: date.into(),
+                last: text.lines().next().unwrap_or_default().to_string(),
+                draft: t.draft.as_ref().map_or(String::new(), draft),
+            })
+        }
+        _ => None,
+    });
+    Ok(topics.collect())
+}
+
+async fn info(client: &Client, peer: PeerRef) -> Result<Info, Error> {
+    let resolved = client.resolve_peer(peer).await?;
+    let mut facts = Vec::new();
+    facts.extend(resolved.username().map(|name| format!("@{name}")));
+    if let Peer::User(user) = &resolved {
+        facts.extend(user.phone().map(|phone| format!("+{phone}")));
+        let id = peer.into();
+        let request = tl::functions::users::GetFullUser { id };
+        let tl::enums::users::UserFull::Full(full) = client.invoke(&request).await?;
+        let tl::enums::UserFull::Full(user) = full.full_user;
+        return Ok(Info {
+            about: user.about.unwrap_or_default(),
+            facts,
+            members: vec![],
+        });
+    }
+    let full = if is_channel(peer.id) {
+        let channel = peer.into();
+        let request = tl::functions::channels::GetFullChannel { channel };
+        client.invoke(&request).await?
+    } else {
+        let chat_id = peer.id.bare_id().unwrap_or_default();
+        let request = tl::functions::messages::GetFullChat { chat_id };
+        client.invoke(&request).await?
+    };
+    let tl::enums::messages::ChatFull::Full(full) = full;
+    let (about, count) = match full.full_chat {
+        tl::enums::ChatFull::Full(chat) => (chat.about, None),
+        tl::enums::ChatFull::ChannelFull(chat) => (chat.about, chat.participants_count),
+        _ => (String::new(), None),
+    };
+    // Many groups and all channels of others keep their members to themselves.
+    let mut members = Vec::new();
+    let mut found = client.iter_participants(peer);
+    while members.len() < 200
+        && let Ok(Some(member)) = found.next().await
+    {
+        use grammers_client::peer::Role;
+        let member_peer = Peer::User(member.user);
+        if let Some(peer) = member_peer.to_ref().await? {
+            let role = match member.role {
+                Role::Creator(_) => "Owner",
+                Role::Admin(_) => "Admin",
+                _ => "",
+            };
+            members.push(Chat {
+                last: (0, role.into()),
+                ..chat(peer, Some(&member_peer))
+            });
+        }
+    }
+    let count = count.unwrap_or(members.len() as i32);
+    facts.push(match members.len() as i32 {
+        shown if shown > 0 && shown < count => format!("{count} members, the first {shown}:"),
+        _ => format!("{count} members"),
+    });
+    Ok(Info {
+        about,
+        facts,
+        members,
+    })
 }
 
 /// Only replies within the same chat; a message in a forum topic is not a reply to the topic.
@@ -749,6 +1356,58 @@ fn replies_to(message: &Message) -> Option<i32> {
 fn mute_until(settings: &tl::enums::PeerNotifySettings) -> Option<i32> {
     let tl::enums::PeerNotifySettings::Settings(settings) = settings;
     settings.mute_until
+}
+
+async fn load_folders(client: Client, ui: Ui, me: PeerId) {
+    let request = tl::functions::messages::GetDialogFilters {};
+    match client.invoke(&request).await {
+        Ok(tl::enums::messages::DialogFilters::Filters(found)) => {
+            let folders = found.filters.iter().filter_map(|f| folder(f, me));
+            ui.send(Event::Folders(folders.collect()));
+        }
+        Err(e) => ui.error(e),
+    }
+}
+
+fn folder(filter: &tl::enums::DialogFilter, me: PeerId) -> Option<Folder> {
+    use tl::enums::{DialogFilter as Filter, InputPeer as P, TextWithEntities};
+    let ids = |peers: &[P]| -> Vec<PeerId> {
+        let id = |peer: &P| match peer {
+            P::PeerSelf => Some(me),
+            P::User(p) => Some(PeerId::user_unchecked(p.user_id)),
+            P::Chat(p) => Some(PeerId::chat_unchecked(p.chat_id)),
+            P::Channel(p) => Some(PeerId::channel_unchecked(p.channel_id)),
+            _ => None,
+        };
+        peers.iter().filter_map(id).collect()
+    };
+    Some(match filter {
+        Filter::Default => return None,
+        Filter::Filter(f) => {
+            let TextWithEntities::Entities(title) = &f.title;
+            Folder {
+                name: title.text.clone(),
+                include: [ids(&f.pinned_peers), ids(&f.include_peers)].concat(),
+                exclude: ids(&f.exclude_peers),
+                contacts: f.contacts,
+                strangers: f.non_contacts,
+                groups: f.groups,
+                channels: f.broadcasts,
+                bots: f.bots,
+                no_muted: f.exclude_muted,
+                no_read: f.exclude_read,
+                no_archived: f.exclude_archived,
+            }
+        }
+        Filter::Chatlist(f) => {
+            let TextWithEntities::Entities(title) = &f.title;
+            Folder {
+                name: title.text.clone(),
+                include: [ids(&f.pinned_peers), ids(&f.include_peers)].concat(),
+                ..Default::default()
+            }
+        }
+    })
 }
 
 async fn load_chats(client: Client, ui: Ui) {
@@ -781,6 +1440,12 @@ async fn load_chats(client: Client, ui: Ui) {
                     unread: raw.unread_count,
                     read_by_them: raw.read_outbox_max_id,
                     mute_until: mute_until(&raw.notify_settings),
+                    archived: raw.folder_id == Some(1),
+                    draft: raw.draft.as_ref().map_or(String::new(), draft),
+                    last: dialog
+                        .last_message
+                        .as_ref()
+                        .map_or_else(Default::default, |m| (m.id(), to_msg(m).preview())),
                     date: dialog
                         .last_message
                         .as_ref()
@@ -800,7 +1465,8 @@ async fn load_chats(client: Client, ui: Ui) {
     }
 }
 
-async fn on_update(update: Update, ui: &Ui) {
+async fn on_update(update: Update, client: &Client, ui: &Ui, me: PeerId) {
+    use tl::enums::DialogPeer;
     use tl::enums::NotifyPeer as Notify;
     use tl::enums::Update as Raw;
     let event = match update {
@@ -825,6 +1491,27 @@ async fn on_update(update: Update, ui: &Ui) {
                 let tl::enums::MessageReactions::Reactions(raw) = &u.reactions;
                 let min = raw.min;
                 Event::Reactions(u.peer.into(), u.msg_id, reactions(&u.reactions), min)
+            }
+            Raw::DraftMessage(u) => {
+                let place = (u.peer.into(), u.top_msg_id.unwrap_or(0));
+                Event::Draft(place, draft(&u.draft))
+            }
+            Raw::DialogPinned(u) => match u.peer {
+                DialogPeer::Peer(p) => Event::Pinned(p.peer.into(), u.pinned),
+                _ => return,
+            },
+            Raw::FolderPeers(u) => {
+                for tl::enums::FolderPeer::Peer(p) in u.folder_peers {
+                    ui.send(Event::Archived(p.peer.into(), p.folder_id == 1));
+                }
+                return;
+            }
+            Raw::DialogFilter(_) | Raw::DialogFilters | Raw::DialogFilterOrder(_) => {
+                return load_folders(client.clone(), ui.clone(), me).await;
+            }
+            Raw::MessagePoll(u) => {
+                let tl::enums::PollResults::Results(results) = u.results;
+                Event::Poll(u.poll_id, results)
             }
             Raw::NotifySettings(u) => {
                 let until = mute_until(&u.notify_settings);
@@ -852,13 +1539,15 @@ async fn on_message(message: &Message, ui: &Ui) {
         Err(e) => return ui.error(e),
     };
     let mut msg = to_msg(message);
-    if replies_to(message).is_some() {
+    if let Some(id) = replies_to(message) {
         let original = message.get_reply().await.ok().flatten();
-        msg.quote = Some(original.map_or("Deleted message".into(), |m| to_msg(&m).snippet()));
+        let snippet = original.map_or("Deleted message".into(), |m| to_msg(&m).snippet());
+        msg.quote = Some((id, snippet));
     }
     let chat = Chat {
         unread: !message.outgoing() as i32,
         date: message.date().as_second(),
+        last: (msg.id, msg.preview()),
         ..chat(peer, message.peer())
     };
     ui.send(Event::New(chat, msg));
@@ -878,6 +1567,18 @@ fn chat(peer_ref: PeerRef, peer: Option<&Peer>) -> Chat {
         date: 0,
         read_by_them: 0,
         mute_until: None,
+        archived: false,
+        contact: matches!(peer, Some(Peer::User(user)) if user.contact()),
+        bot: matches!(peer, Some(Peer::User(user)) if user.is_bot()),
+        forum: is_forum(peer),
+        last: Default::default(),
+        draft: String::new(),
+        avatar: match peer {
+            Some(Peer::User(user)) => user.photo().map(|p| p.photo_id),
+            Some(Peer::Group(group)) => group.photo().map(|p| p.photo_id),
+            Some(Peer::Channel(channel)) => channel.photo().map(|p| p.photo_id),
+            _ => None,
+        },
     }
 }
 
@@ -898,35 +1599,73 @@ fn to_msg(message: &Message) -> Msg {
     let id = message.id();
     let media = message.media();
     let mut photo = None;
+    let mut large = None;
+    let mut poll = None;
     let mut file = None;
+    let mut kind = Kind::Text;
     let tag = match &media {
         _ if message.action().is_some() => "[chat event]".into(),
         None | Some(Media::WebPage(_)) => String::new(),
         Some(Media::Photo(p)) => {
-            photo = preview(p.thumbs());
+            kind = Kind::Photo;
+            photo = fitting(p.thumbs(), 480.0);
+            large = fitting(p.thumbs(), f32::INFINITY).map(|(picture, _)| picture);
             file = Some(format!("photo_{id}.jpg"));
             "[photo]".into()
         }
         Some(Media::Document(d)) => {
-            let kind = d.mime_type().and_then(|m| m.split('/').nth(1));
-            let kind = kind.filter(|k| k.bytes().all(|b| b.is_ascii_alphanumeric()));
-            let fallback = format!("file_{id}.{}", kind.unwrap_or("bin"));
+            let mime = d.mime_type().unwrap_or_default();
+            let extension = mime.split('/').nth(1);
+            let extension = extension.filter(|k| k.bytes().all(|b| b.is_ascii_alphanumeric()));
+            let fallback = format!("file_{id}.{}", extension.unwrap_or("bin"));
             let name = safe_name(d.name().unwrap_or(&fallback));
             let megabytes = d.size().unwrap_or(0) as f64 / 1e6;
-            let tag = format!("{name} ({megabytes:.1} MB)");
-            file = Some(name);
+            file = Some(name.clone());
+            photo = fitting(d.thumbs(), 480.0);
+            if matches!(mime, "image/jpeg" | "image/png" | "image/webp") {
+                large = media.clone().map(|m| Picture::File(m.into()));
+            }
+            if let Some(seconds) = voice_seconds(d) {
+                kind = Kind::Voice(seconds);
+                "Voice message".into()
+            } else {
+                kind = Kind::File;
+                let what = if d.is_animated() { "GIF" } else { &name };
+                format!("{what} ({megabytes:.1} MB)")
+            }
+        }
+        Some(Media::Sticker(s)) => {
+            kind = Kind::Sticker;
+            // Moving stickers are shown as their still picture.
+            let still = s.document.mime_type() == Some("image/webp");
+            photo = match s
+                .document
+                .resolution()
+                .filter(|&(w, h)| still && w > 0 && h > 0)
+            {
+                Some((w, h)) => media
+                    .clone()
+                    .map(|m| (Picture::File(m.into()), [w as f32, h as f32])),
+                None => fitting(s.document.thumbs(), 480.0),
+            };
+            format!("[sticker {}]", s.emoji())
+        }
+        Some(Media::Contact(_)) => "[contact]".into(),
+        Some(Media::Poll(p)) => {
+            let new = to_poll(p);
+            let tag = format!("Poll: {}", new.question);
+            poll = Some(new);
             tag
         }
-        Some(Media::Sticker(s)) => format!("[sticker {}]", s.emoji()),
-        Some(Media::Contact(_)) => "[contact]".into(),
-        Some(Media::Poll(_)) => "[poll]".into(),
         Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => "[location]".into(),
         Some(_) => "[media]".into(),
     };
     let entities = message.fmt_entities().map_or(&[][..], |e| e);
-    let (links, formatted) = links(message.text(), entities);
+    let forward = message.forward_header();
     Msg {
         id,
+        topic: topic_of(message),
+        kind,
         out: message.outgoing(),
         silent: message.silent(),
         sender: message
@@ -935,10 +1674,17 @@ fn to_msg(message: &Message) -> Msg {
             .map(name),
         tag,
         text: message.text().to_string(),
-        links,
-        formatted,
+        links: links(message.text(), entities),
+        styles: markup::styles(message.text(), entities),
+        source: markup::unparse(message.text(), entities),
         quote: None,
+        forwarded: forward.map(|tl::enums::MessageFwdHeader::Header(h)| match h.from_name {
+            Some(name) => format!("Forwarded from {name}"),
+            None => "Forwarded".into(),
+        }),
         photo,
+        large,
+        poll,
         file: media.map(Box::new).zip(file),
         reactions: match &message.raw {
             tl::enums::Message::Message(m) => m.reactions.as_ref().map_or(vec![], reactions),
@@ -952,8 +1698,46 @@ fn to_msg(message: &Message) -> Msg {
     }
 }
 
-/// The smallest size that still looks sharp in a bubble.
-fn preview(sizes: Vec<PhotoSize>) -> Option<(PhotoSize, [f32; 2])> {
+fn voice_seconds(document: &Document) -> Option<i32> {
+    let Some(tl::enums::Document::Document(d)) = &document.raw.document else {
+        return None;
+    };
+    d.attributes.iter().find_map(|a| match a {
+        tl::enums::DocumentAttribute::Audio(a) if a.voice => Some(a.duration),
+        _ => None,
+    })
+}
+
+fn to_poll(raw: &grammers_client::media::Poll) -> Poll {
+    let text =
+        |tl::enums::TextWithEntities::Entities(t): &tl::enums::TextWithEntities| t.text.clone();
+    let answers = raw.raw.answers.iter().filter_map(|answer| match answer {
+        tl::enums::PollAnswer::Answer(a) => Some(Answer {
+            text: text(&a.text),
+            option: a.option.clone(),
+            voters: 0,
+            mine: false,
+            correct: false,
+        }),
+        _ => None,
+    });
+    let mut poll = Poll {
+        id: raw.raw.id,
+        question: text(&raw.raw.question),
+        answers: answers.collect(),
+        total: 0,
+        multiple: raw.raw.multiple_choice,
+        quiz: raw.raw.quiz,
+        closed: raw.raw.closed,
+        public: raw.raw.public_voters,
+        can_undo: !raw.raw.quiz && !raw.raw.revoting_disabled,
+    };
+    poll.update(&raw.raw_results);
+    poll
+}
+
+/// The smallest size that is at least this wide, or else the biggest there is.
+fn fitting(sizes: Vec<PhotoSize>, width: f32) -> Option<(Picture, [f32; 2])> {
     let mut sizes: Vec<_> = sizes
         .into_iter()
         .filter_map(|size| {
@@ -966,9 +1750,10 @@ fn preview(sizes: Vec<PhotoSize>) -> Option<(PhotoSize, [f32; 2])> {
         })
         .collect();
     sizes.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
-    let sharp = sizes.iter().position(|(_, [w, _])| *w >= 480.0);
+    let sharp = sizes.iter().position(|(_, [w, _])| *w >= width);
     let index = sharp.or(sizes.len().checked_sub(1))?;
-    Some(sizes.swap_remove(index))
+    let (size, area) = sizes.swap_remove(index);
+    Some((Picture::Size(size), area))
 }
 
 fn reactions(raw: &tl::enums::MessageReactions) -> Vec<Reaction> {
@@ -987,50 +1772,22 @@ fn reactions(raw: &tl::enums::MessageReactions) -> Vec<Reaction> {
         .collect()
 }
 
-/// Web links in the text, and whether it has formatting that plain text can't express.
-fn links(text: &str, entities: &[tl::enums::MessageEntity]) -> (Vec<(Range<usize>, String)>, bool) {
+fn links(text: &str, entities: &[tl::enums::MessageEntity]) -> Vec<(Range<usize>, String)> {
     use tl::enums::MessageEntity as E;
     let mut links = Vec::new();
-    let mut formatted = false;
     for entity in entities {
         let (offset, length, url) = match entity {
             E::Url(e) => (e.offset, e.length, None),
-            E::TextUrl(e) => {
-                formatted = true;
-                (e.offset, e.length, Some(e.url.as_str()))
-            }
-            E::Unknown(_)
-            | E::Mention(_)
-            | E::Hashtag(_)
-            | E::BotCommand(_)
-            | E::Email(_)
-            | E::Phone(_)
-            | E::Cashtag(_)
-            | E::BankCard(_) => continue,
-            _ => {
-                formatted = true;
-                continue;
-            }
+            E::TextUrl(e) => (e.offset, e.length, Some(e.url.as_str())),
+            _ => continue,
         };
-        let range = utf8_index(text, offset)..utf8_index(text, offset.saturating_add(length));
+        let range = markup::range(text, offset, length);
         if let Some(url) = web_url(url.unwrap_or(&text[range.clone()])) {
             links.push((range, url));
         }
     }
     links.sort_by_key(|(range, _)| range.start);
-    (links, formatted)
-}
-
-/// Telegram counts text in UTF-16 units.
-fn utf8_index(text: &str, utf16: i32) -> usize {
-    let mut units = 0;
-    for (index, c) in text.char_indices() {
-        if units >= utf16 {
-            return index;
-        }
-        units += c.len_utf16() as i32;
-    }
-    text.len()
+    links
 }
 
 /// Only ever web addresses: other schemes can start programs on this computer.
@@ -1135,7 +1892,7 @@ mod tests {
             }
             .into(),
         ];
-        let (found, formatted) = links(text, &entities);
+        let found = links(text, &entities);
         let found: Vec<_> = found
             .iter()
             .map(|(r, u)| (&text[r.clone()], u.as_str()))
@@ -1147,7 +1904,6 @@ mod tests {
                 ("here", "https://rust-lang.org")
             ]
         );
-        assert!(formatted);
         // Offsets past the end must not crash.
         let wild = tl::types::MessageEntityUrl {
             offset: 500,
@@ -1181,5 +1937,31 @@ mod tests {
             assert_eq!(safe_name(name), safe);
         }
         assert!(safe_name(&"x".repeat(500)).len() <= 111);
+    }
+
+    #[test]
+    fn pictures_survive_and_bombs_do_not() {
+        let mut image = ColorImage::filled([50, 20], Color32::from_rgb(10, 200, 30));
+        image[(3, 4)] = Color32::TRANSPARENT;
+        let png = png(&image).unwrap();
+        assert_eq!(decode(&png, LARGE).unwrap(), image);
+        assert_eq!(decode(&png, 25).unwrap().resolution(), [25, 10]);
+        assert!(decode(b"not a picture", LARGE).is_err());
+
+        // Claims 60000 by 60000 pixels, over 10 GB.
+        let mut bomb = png;
+        for at in [16, 20] {
+            bomb[at..at + 4].copy_from_slice(&60_000u32.to_be_bytes());
+        }
+        let mut crc = !0u32;
+        for byte in &bomb[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = crc >> 1 ^ (0xedb8_8320 * (crc & 1));
+            }
+        }
+        bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        let error = decode(&bomb, LARGE).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("limit"), "{error}");
     }
 }

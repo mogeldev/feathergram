@@ -35,6 +35,8 @@ Name: "{autoprograms}\Feathergram"; Filename: "{app}\feathergram.exe"; IconFilen
 [Registry]
 ; The app writes this itself for its notifications.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\TgClient"; ValueType: none; Flags: uninsdeletekey
+; Written by "Start with Windows" in the app's menu.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "Feathergram"; ValueType: none; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\feathergram.exe"; Description: "Start Feathergram"; Flags: nowait postinstall skipifsilent

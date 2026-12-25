@@ -5,20 +5,27 @@ use eframe::egui::{Context, Event as Input, Key, Modifiers, PointerButton, Pos2,
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::*;
-use crate::backend::Reaction;
+use crate::backend::{Answer, Kind, Picture, Poll, Reaction};
+use crate::voice::Sound;
 
 fn msg(id: i32, text: &str) -> Msg {
     Msg {
         id,
+        topic: 0,
+        kind: Kind::Text,
         out: false,
         silent: false,
         sender: None,
         tag: String::new(),
         text: text.into(),
         links: vec![],
-        formatted: false,
+        styles: vec![],
+        source: Some(text.into()),
         quote: None,
+        forwarded: None,
         photo: None,
+        large: None,
+        poll: None,
         file: None,
         reactions: vec![],
         time: String::new(),
@@ -39,6 +46,13 @@ fn chat(id: i64, date: i64, unread: i32) -> Chat {
         date,
         read_by_them: 0,
         mute_until: None,
+        archived: false,
+        contact: false,
+        bot: false,
+        forum: false,
+        last: (0, String::new()),
+        draft: String::new(),
+        avatar: None,
     }
 }
 
@@ -133,9 +147,13 @@ impl Driver {
     }
 
     fn click_at(&mut self, pos: Pos2) {
+        self.press(pos, PointerButton::Primary);
+    }
+
+    fn press(&mut self, pos: Pos2, button: PointerButton) {
         let button = |pressed| Input::PointerButton {
             pos,
-            button: PointerButton::Primary,
+            button,
             pressed,
             modifiers: Modifiers::NONE,
         };
@@ -180,7 +198,7 @@ impl Driver {
         d.apply(Event::Chats(vec![chat(1, 100, 0), chat(2, 50, 0)], true));
         d.click("chat1");
         d.apply(Event::History {
-            peer: user(1).id,
+            place: (user(1).id, 0),
             before: 0,
             page: messages,
         });
@@ -287,7 +305,7 @@ fn nothing_typed_is_ever_lost() {
 
     let mut t = Thread::default();
     t.restore(Outgoing {
-        files: vec!["a.txt".into()],
+        files: vec![Attachment::File("a.txt".into())],
         reply_to: Some((1, "q".into())),
         ..Default::default()
     });
@@ -300,9 +318,9 @@ fn delete_only_hits_the_right_chats() {
     let mut d = Driver::new();
     let (user, channel) = (user(1).id, PeerId::channel_unchecked(1));
     for peer in [user, channel] {
-        d.app.account.threads.entry(peer).or_default().msgs = vec![msg(7, "x")];
+        d.app.account.threads.entry((peer, 0)).or_default().msgs = vec![msg(7, "x")];
     }
-    let count = |d: &Driver, peer| d.app.account.threads[&peer].msgs.len();
+    let count = |d: &Driver, peer| d.app.account.threads[&(peer, 0)].msgs.len();
     d.apply(Event::Deleted(None, vec![7]));
     assert_eq!((count(&d, user), count(&d, channel)), (0, 1));
     d.apply(Event::Deleted(Some(channel), vec![7]));
@@ -312,7 +330,7 @@ fn delete_only_hits_the_right_chats() {
 #[test]
 fn updates_keep_what_telegram_left_out() {
     let mut d = Driver::with_chat(vec![Msg {
-        quote: Some("quoted".into()),
+        quote: Some((9, "quoted".into())),
         reactions: vec![Reaction {
             emoji: "🔥".into(),
             count: 1,
@@ -326,14 +344,14 @@ fn updates_keep_what_telegram_left_out() {
         mine: false,
     }];
     d.apply(Event::Reactions(user(1).id, 1, new.clone(), true));
-    let shown = |d: &Driver| d.app.account.threads[&user(1).id].msgs[0].clone();
+    let shown = |d: &Driver| d.app.account.threads[&(user(1).id, 0)].msgs[0].clone();
     assert!(shown(&d).reactions[0].mine);
     d.apply(Event::Reactions(user(1).id, 1, new, false));
     assert!(!shown(&d).reactions[0].mine);
     d.apply(Event::Edited(user(1).id, msg(1, "b")));
     assert_eq!(
-        (shown(&d).text.as_str(), shown(&d).quote.as_deref()),
-        ("b", Some("quoted"))
+        (shown(&d).text.as_str(), shown(&d).quote),
+        ("b", Some((9, "quoted".into())))
     );
 }
 
@@ -347,7 +365,7 @@ fn open_type_and_send() {
     let sent = d.sent();
     assert!(matches!(
         sent[..],
-        [Cmd::Load { before: 0, .. }, Cmd::Read(_)]
+        [Cmd::Load { before: 0, .. }, Cmd::Read(_, 0, _)]
     ));
     d.enter(Modifiers::NONE);
     assert!(d.sent().is_empty(), "empty message");
@@ -356,17 +374,17 @@ fn open_type_and_send() {
     d.type_text("b");
     assert!(d.sent().is_empty());
     d.enter(Modifiers::NONE);
-    assert!(matches!(&d.sent()[..], [Cmd::Send(_, m)] if *m == text("a\nb")));
+    assert!(matches!(&d.sent()[..], [Cmd::Send(_, 0, m)] if *m == text("a\nb")));
 
     d.frame(vec![]);
     d.type_text("more");
-    d.apply(Event::Picked(user(1).id, vec!["a.txt".into()]));
+    d.apply(Event::Picked((user(1).id, 0), vec!["a.txt".into()]));
     d.click_icon("Send (Enter)");
     let expected = Outgoing {
-        files: vec!["a.txt".into()],
+        files: vec![Attachment::File("a.txt".into())],
         ..text("more")
     };
-    assert!(matches!(&d.sent()[..], [Cmd::Send(_, m)] if *m == expected));
+    assert!(matches!(&d.sent()[..], [Cmd::Send(_, 0, m)] if *m == expected));
 }
 
 #[test]
@@ -382,8 +400,10 @@ fn reply_edit_react_and_delete() {
     d.frame(vec![]);
     d.type_text("!");
     d.enter(Modifiers::NONE);
-    assert!(matches!(&d.sent()[..], [Cmd::Send(_, m)] if m.edit == Some(8) && m.text.len() == 5));
-    let compose = |d: &Driver| d.app.account.threads[&user(1).id].compose.clone();
+    assert!(
+        matches!(&d.sent()[..], [Cmd::Send(_, 0, m)] if m.edit == Some(8) && m.text.len() == 5)
+    );
+    let compose = |d: &Driver| d.app.account.threads[&(user(1).id, 0)].compose.clone();
     assert_eq!(compose(&d), text("draft"), "the draft survives an edit");
 
     d.menu("mine");
@@ -391,7 +411,7 @@ fn reply_edit_react_and_delete() {
     d.frame(vec![]);
     d.enter(Modifiers::NONE);
     let sent = d.sent();
-    assert!(matches!(&sent[..], [Cmd::Send(_, m)] if m.reply_to == Some((8, "mine".into()))));
+    assert!(matches!(&sent[..], [Cmd::Send(_, 0, m)] if m.reply_to == Some((8, "mine".into()))));
 
     d.menu("mine");
     d.click("🔥");
@@ -511,4 +531,536 @@ fn one_time_below_messages_sent_together() {
         .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "09:38"));
     assert_eq!(times.count(), 1);
     assert!((d.find("text2").y..d.find("text3").y).contains(&d.find("09:38").y));
+}
+
+fn compose(d: &Driver) -> Outgoing {
+    d.app.account.threads[&(user(1).id, 0)].compose.clone()
+}
+
+fn photo(id: i32) -> Msg {
+    let size = grammers_client::tl::types::PhotoSize {
+        r#type: "x".into(),
+        w: 300,
+        h: 200,
+        size: 9,
+    };
+    let photo = grammers_client::tl::types::Photo {
+        has_stickers: false,
+        id: 1,
+        access_hash: 1,
+        file_reference: vec![],
+        date: 0,
+        sizes: vec![size.into()],
+        video_sizes: None,
+        dc_id: 2,
+    };
+    let sizes = grammers_client::media::Photo::from_raw(photo.into()).thumbs();
+    let picture = Picture::Size(sizes.into_iter().next().unwrap());
+    Msg {
+        kind: Kind::Photo,
+        tag: "[photo]".into(),
+        photo: Some((picture.clone(), [300.0, 200.0])),
+        large: Some(picture),
+        ..msg(id, "")
+    }
+}
+
+#[test]
+fn folders_and_archive_sort_the_list() {
+    let muted = Chat {
+        mute_until: Some(i32::MAX),
+        contact: true,
+        ..chat(1, 5, 1)
+    };
+    let archived = Chat {
+        archived: true,
+        ..chat(2, 4, 0)
+    };
+    let group = Chat {
+        scope: Scope::Groups,
+        ..chat(3, 3, 0)
+    };
+    let folder = Folder {
+        name: "Work".into(),
+        contacts: true,
+        groups: true,
+        no_read: true,
+        exclude: vec![],
+        include: vec![archived.peer.id],
+        ..Default::default()
+    };
+    assert!(folder.contains(&muted, true), "unread contact");
+    assert!(folder.contains(&archived, false), "added by hand");
+    assert!(!folder.contains(&group, false), "nothing unread");
+    let quiet = Folder {
+        contacts: true,
+        no_muted: true,
+        ..Default::default()
+    };
+    assert!(!quiet.contains(&muted, true) && quiet.contains(&muted, false));
+    let without = Folder {
+        contacts: true,
+        include: vec![muted.peer.id],
+        exclude: vec![muted.peer.id],
+        ..Default::default()
+    };
+    assert!(!without.contains(&muted, false));
+
+    let mut d = Driver::new();
+    d.apply(Event::Chats(vec![muted, archived, group], true));
+    d.apply(Event::Folders(vec![folder]));
+    let shown = |d: &mut Driver| {
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let names = ["chat1", "chat2", "chat3"];
+        names.map(|name| d.nodes.keys().any(|k| k.starts_with(name)))
+    };
+    assert_eq!(shown(&mut d), [true, false, true]);
+    d.click("Work");
+    assert_eq!(shown(&mut d), [true, true, false]);
+    d.click("Archive");
+    assert_eq!(shown(&mut d), [false, true, false]);
+    // Without anything in it there is no archive to be in.
+    d.apply(Event::Archived(user(2).id, false));
+    assert_eq!(shown(&mut d), [true, true, true]);
+}
+
+#[test]
+fn right_click_mutes_pins_and_archives() {
+    for (label, check) in [
+        (
+            "Mute",
+            (|c| matches!(c, Cmd::Mute(_, true))) as fn(&Cmd) -> bool,
+        ),
+        ("Pin", |c| matches!(c, Cmd::Pin(_, true))),
+        ("Archive", |c| matches!(c, Cmd::Archive(_, true))),
+    ] {
+        let mut d = Driver::new();
+        d.apply(Event::Chats(vec![chat(1, 1, 0), chat(2, 2, 0)], true));
+        d.frame(vec![]);
+        d.frame(vec![]);
+        d.press(d.find("chat1"), PointerButton::Secondary);
+        d.click(label);
+        let sent = d.sent();
+        assert!(sent.len() == 1 && check(&sent[0]), "{label}");
+    }
+    let mut d = Driver::new();
+    d.apply(Event::Chats(vec![chat(1, 1, 0), chat(2, 2, 0)], true));
+    d.apply(Event::Pinned(user(1).id, true));
+    assert_eq!(d.app.account.chats[0].name, "chat1");
+}
+
+#[test]
+fn the_list_shows_the_last_message() {
+    let mut d = Driver::with_chat(vec![msg(1, "first")]);
+    let new = Chat {
+        last: (2, "second".into()),
+        ..chat(1, 200, 1)
+    };
+    d.apply(Event::New(new, msg(2, "second")));
+    let last = |d: &Driver| d.app.account.chats[0].last.1.clone();
+    assert_eq!(last(&d), "second");
+    d.apply(Event::Edited(user(1).id, msg(2, "changed")));
+    assert_eq!(last(&d), "changed");
+    d.apply(Event::Deleted(None, vec![2]));
+    assert_eq!(last(&d), "first");
+    d.apply(Event::Deleted(None, vec![1]));
+    assert_eq!(last(&d), "Deleted message");
+}
+
+#[test]
+fn drafts_travel_between_devices() {
+    let mut d = Driver::with_chat(vec![]);
+    let place = (user(1).id, 0);
+    let ctx = d.app.ui.1.clone();
+    let pause = |d: &mut Driver| {
+        let thread = d.app.account.threads.get_mut(&place).unwrap();
+        if let Some((since, _)) = &mut thread.typed {
+            *since -= PAUSE;
+        }
+        d.app.tick(&ctx);
+        d.sent()
+    };
+    d.type_text("half a");
+    d.app.tick(&d.app.ui.1.clone());
+    assert!(d.sent().is_empty(), "still typing");
+    assert!(matches!(&pause(&mut d)[..], [Cmd::Draft(_, 0, t)] if t == "half a"));
+    assert!(pause(&mut d).is_empty(), "only once");
+
+    d.apply(Event::Draft(place, "half a sentence".into()));
+    assert_eq!(compose(&d).text, "half a sentence");
+    assert!(pause(&mut d).is_empty(), "must not echo");
+    d.type_text("!");
+    d.apply(Event::Draft(place, "from the phone".into()));
+    assert!(compose(&d).text.contains('!'), "what is typed here wins");
+    assert_eq!(pause(&mut d).len(), 1);
+
+    d.enter(Modifiers::NONE);
+    assert!(matches!(&d.sent()[..], [Cmd::Send(..)]));
+    assert!(pause(&mut d).is_empty(), "sending deletes it already");
+    // Editing an old message is no draft, and one that arrives meanwhile waits.
+    let own = Msg {
+        out: true,
+        ..msg(8, "mine")
+    };
+    d.apply(Event::New(chat(1, 300, 0), own));
+    d.menu("mine");
+    d.click("Edit");
+    d.type_text("?");
+    assert!(pause(&mut d).is_empty());
+    d.apply(Event::Draft(place, "later".into()));
+    assert!(compose(&d).edit.is_some());
+    d.app.account.threads.get_mut(&place).unwrap().end_edit();
+    assert_eq!(compose(&d), text("later"));
+
+    let waiting = Chat {
+        draft: "unsent".into(),
+        ..chat(2, 50, 0)
+    };
+    d.apply(Event::Chats(vec![waiting], true));
+    d.frame(vec![]);
+    d.frame(vec![]);
+    d.find("Draft: unsent");
+}
+
+#[test]
+fn quotes_lead_to_the_original() {
+    let reply = |id, to: i32| Msg {
+        quote: Some((to, format!("quote{to}"))),
+        ..msg(id, &format!("reply{id}"))
+    };
+    let mut page: Vec<Msg> = (10..60).map(|id| msg(id, &format!("text{id}"))).collect();
+    page.extend([reply(60, 11), reply(61, 3)]);
+    let mut d = Driver::with_chat(page);
+    d.frame(vec![]);
+    d.frame(vec![]);
+    d.click("» quote11");
+    d.frame(vec![]);
+    d.frame(vec![]);
+    let y = d.find("text11").y;
+    assert!(
+        (0.0..600.0).contains(&y),
+        "scrolled to it, but it is at {y}"
+    );
+    assert!(d.sent().is_empty());
+
+    // An older one has to be fetched first.
+    let thread = d.app.account.threads.get_mut(&(user(1).id, 0)).unwrap();
+    thread.msgs = vec![reply(61, 3)];
+    d.click("» quote3");
+    assert!(matches!(d.sent()[..], [Cmd::Around(_, 0, 3)]));
+    let around = (1..50).map(|id| msg(id, &format!("old{id}"))).collect();
+    d.apply(Event::Around(user(1).id, 3, around));
+    d.frame(vec![]);
+    d.frame(vec![]);
+    let y = d.find("old3").y;
+    assert!((0.0..600.0).contains(&y), "{y}");
+    d.click("Back to the newest messages");
+    d.frame(vec![]);
+    d.find("reply61");
+}
+
+#[test]
+fn search_results_lead_into_the_chat() {
+    let mut d = Driver::with_chat(vec![msg(100, "now")]);
+    d.key(Key::F, Modifiers::COMMAND);
+    d.apply(Event::Found(user(1).id, vec![msg(5, "found")]));
+    d.click("Show in chat");
+    assert!(matches!(d.sent()[..], [Cmd::Around(_, 0, 5)]));
+}
+
+#[test]
+fn forward_to_a_chat() {
+    let mut d = Driver::with_chat(vec![msg(7, "hello")]);
+    d.menu("hello");
+    d.click("Forward");
+    d.frame(vec![]);
+    d.type_text("chat2");
+    d.click("Forward to");
+    // Also in the list behind the window, the last one is on top.
+    d.click("chat2");
+    let sent = d.sent();
+    assert!(
+        matches!(&sent[..], [Cmd::Forward { from, id: 7, to, .. }] if *from == user(1) && *to == user(2))
+    );
+    assert!(d.app.account.forward.is_none());
+}
+
+#[test]
+fn formatting_can_be_typed_and_edited() {
+    let mut d = Driver::with_chat(vec![Msg {
+        out: true,
+        source: Some("a **b**".into()),
+        ..msg(1, "a b")
+    }]);
+    d.type_text("word");
+    d.key(Key::A, Modifiers::COMMAND);
+    d.key(Key::B, Modifiers::COMMAND);
+    assert_eq!(compose(&d).text, "**word**");
+    d.key(Key::B, Modifiers::COMMAND);
+    d.key(Key::I, Modifiers::COMMAND);
+    assert_eq!(compose(&d).text, "__word__");
+    d.menu("a b");
+    d.click("Edit");
+    assert_eq!(compose(&d).text, "a **b**");
+
+    // Formatting there is no sign for would be lost.
+    let mut d = Driver::with_chat(vec![Msg {
+        out: true,
+        source: None,
+        ..msg(1, "secret")
+    }]);
+    d.menu("secret");
+    d.click("Edit");
+    assert_eq!(compose(&d).edit, None);
+}
+
+#[test]
+fn a_pasted_picture_is_attached() {
+    let mut d = Driver::with_chat(vec![]);
+    d.frame(vec![]);
+    let image = egui::ColorImage::filled([4, 3], Color32::RED);
+    d.frame(vec![Input::PasteImage(image.into())]);
+    d.frame(vec![]);
+    d.find("Picture, 4 × 3");
+    d.enter(Modifiers::NONE);
+    let sent = d.sent();
+    assert!(
+        matches!(&sent[..], [Cmd::Send(_, 0, m)] if matches!(m.files[..], [Attachment::Picture(_)]))
+    );
+}
+
+#[test]
+fn pictures_open_large() {
+    let mut d = Driver::with_chat(vec![photo(4)]);
+    d.frame(vec![]);
+    d.sent();
+    d.click_icon("[photo]");
+    assert!(matches!(d.sent()[..], [Cmd::View(4, _)]));
+    let image = || egui::ColorImage::filled([40, 30], Color32::RED);
+    d.apply(Event::View(9, Some(image())));
+    assert!(
+        matches!(d.app.account.viewer, Some((4, None))),
+        "another one"
+    );
+    d.apply(Event::View(4, Some(image())));
+    d.frame(vec![]);
+    assert!(matches!(d.app.account.viewer, Some((4, Some(_)))));
+    d.key(Key::Escape, Modifiers::NONE);
+    d.frame(vec![]);
+    assert!(d.app.account.viewer.is_none());
+}
+
+#[test]
+fn polls() {
+    let answer = |text: &str| Answer {
+        text: text.into(),
+        option: text.into(),
+        voters: 0,
+        mine: false,
+        correct: false,
+    };
+    let poll = Poll {
+        id: 77,
+        question: "Pizza?".into(),
+        answers: vec![answer("yes"), answer("no")],
+        total: 0,
+        multiple: false,
+        quiz: false,
+        closed: false,
+        public: false,
+        can_undo: true,
+    };
+    let with = |poll: &Poll| {
+        Driver::with_chat(vec![Msg {
+            poll: Some(poll.clone()),
+            ..msg(1, "")
+        }])
+    };
+    let mut d = with(&poll);
+    d.click("yes");
+    assert!(matches!(&d.sent()[..], [Cmd::Vote(_, 1, o)] if *o == [b"yes".to_vec()]));
+
+    let results = |min, mine| grammers_client::tl::types::PollResults {
+        min,
+        has_unread_votes: false,
+        can_view_stats: false,
+        results: Some(vec![
+            grammers_client::tl::types::PollAnswerVoters {
+                chosen: mine,
+                correct: false,
+                option: b"yes".to_vec(),
+                voters: Some(3),
+                recent_voters: None,
+            }
+            .into(),
+        ]),
+        total_voters: Some(4),
+        recent_voters: None,
+        solution: None,
+        solution_entities: None,
+        solution_media: None,
+    };
+    d.apply(Event::Poll(77, results(false, true).into()));
+    // The one for everybody doesn't know what we chose.
+    d.apply(Event::Poll(77, results(true, false).into()));
+    d.frame(vec![]);
+    d.find("yes (75%, your vote)");
+    d.click("Take back my vote");
+    assert!(matches!(&d.sent()[..], [Cmd::Vote(_, 1, o)] if o.is_empty()));
+
+    let mut d = with(&Poll {
+        multiple: true,
+        ..poll
+    });
+    d.click("yes");
+    d.click("no");
+    assert!(d.sent().is_empty());
+    d.click("Vote");
+    assert!(matches!(&d.sent()[..], [Cmd::Vote(_, 1, o)] if o.len() == 2));
+}
+
+#[test]
+fn forums_have_topics() {
+    let forum = PeerId::channel_unchecked(5).to_ambient_ref();
+    let as_forum = |unread, last: &str| Chat {
+        peer: forum,
+        name: "Forum".into(),
+        scope: Scope::Groups,
+        forum: true,
+        last: (1, last.into()),
+        ..chat(5, 100, unread)
+    };
+    let topic = |id, name: &str| Topic {
+        id,
+        name: name.into(),
+        pinned: false,
+        unread: 0,
+        date: 1,
+        last: String::new(),
+        draft: String::new(),
+    };
+    let mut d = Driver::new();
+    d.apply(Event::Chats(vec![as_forum(0, "")], true));
+    d.click("Forum");
+    assert!(matches!(d.sent()[..], [Cmd::Topics(p)] if p == forum));
+    d.apply(Event::Topics(
+        forum.id,
+        vec![topic(1, "General"), topic(40, "Rust")],
+    ));
+    d.click("Rust");
+    let sent = d.sent();
+    assert!(matches!(
+        sent[..],
+        [Cmd::Load { topic: 40, .. }, Cmd::Topics(_)]
+    ));
+    let in_topic = |id, topic, text: &str| Msg {
+        topic,
+        ..msg(id, text)
+    };
+    let place = (forum.id, 40);
+    d.apply(Event::History {
+        place,
+        before: 0,
+        page: vec![in_topic(50, 40, "in rust")],
+    });
+    d.frame(vec![]);
+    d.sent();
+    d.apply(Event::New(as_forum(1, "x"), in_topic(51, 1, "in general")));
+    assert_eq!(d.app.account.threads[&place].msgs.len(), 1, "another topic");
+    assert_eq!(d.app.account.topic(forum.id, 1).unwrap().unread, 1);
+    d.apply(Event::New(as_forum(1, "y"), in_topic(52, 40, "also rust")));
+    d.frame(vec![]);
+    assert!(matches!(d.sent()[..], [Cmd::Read(_, 40, 52)]));
+    assert_eq!(
+        d.app.account.chats[0].unread, 1,
+        "the other topic is still unread"
+    );
+    d.type_text("hi");
+    d.enter(Modifiers::NONE);
+    assert!(matches!(&d.sent()[..], [Cmd::Send(_, 40, m)] if m.text == "hi"));
+    // Telegram searches the whole group.
+    let found = vec![in_topic(7, 1, "hit"), in_topic(8, 40, "hit too")];
+    d.apply(Event::Found(forum.id, found));
+    assert_eq!(d.app.account.results.as_ref().unwrap().len(), 1);
+    d.apply(Event::Found(forum.id, vec![]));
+    d.app.account.stop_searching();
+    d.click_icon("All topics");
+    d.frame(vec![]);
+    d.find("General");
+}
+
+#[test]
+fn group_info_and_members() {
+    let mut d = Driver::with_chat(vec![]);
+    d.click("chat1");
+    assert!(matches!(d.sent()[..], [Cmd::Info(p)] if p == user(1)));
+    d.apply(Event::Info(
+        user(1).id,
+        Info {
+            about: "All about us".into(),
+            facts: vec!["2 members".into()],
+            members: vec![chat(8, 0, 0), chat(9, 0, 0)],
+        },
+    ));
+    d.frame(vec![]);
+    d.frame(vec![]);
+    d.find("All about us");
+    d.click("chat9");
+    assert!(matches!(d.sent()[..], [Cmd::Load { peer, .. }] if peer == user(9)));
+    assert!(d.app.account.info.is_none());
+}
+
+#[test]
+fn voice_messages_play_and_stop() {
+    let media = grammers_client::media::Media::from_raw(
+        grammers_client::tl::types::MessageMediaDice {
+            value: 1,
+            emoticon: String::new(),
+            game_outcome: None,
+        }
+        .into(),
+    );
+    let mut d = Driver::with_chat(vec![Msg {
+        kind: Kind::Voice(75),
+        file: Some((media.unwrap().into(), "voice.ogg".into())),
+        ..msg(1, "")
+    }]);
+    // Silent, whatever length it claims.
+    let sound = |seconds| {
+        let mut sound = Sound::new(&[], 1);
+        sound.seconds = seconds;
+        Ok(sound)
+    };
+    d.click("Play voice message (1:15)");
+    assert!(matches!(d.sent()[..], [Cmd::Voice(1, _)]));
+    d.apply(Event::Voice(2, sound(9.0)));
+    assert!(
+        matches!(d.app.account.voice, Some((1, None))),
+        "another one"
+    );
+    d.apply(Event::Voice(1, sound(75.0)));
+    d.click("Stop (0:00 of 1:15)");
+    assert!(d.app.account.voice.is_none());
+    // Too late, it was stopped.
+    d.apply(Event::Voice(1, sound(75.0)));
+    assert!(d.app.account.voice.is_none());
+    d.click("Play voice message (1:15)");
+    d.apply(Event::Voice(1, sound(0.0)));
+    d.app.tick(&d.app.ui.1.clone());
+    assert!(d.app.account.voice.is_none(), "over");
+}
+
+#[test]
+fn profile_pictures_load_once() {
+    let with = Chat {
+        avatar: Some(3),
+        ..chat(1, 1, 0)
+    };
+    let mut d = Driver::new();
+    d.apply(Event::Chats(vec![with, chat(2, 2, 0)], true));
+    d.frame(vec![]);
+    d.frame(vec![]);
+    d.frame(vec![]);
+    assert!(matches!(d.sent()[..], [Cmd::Avatar(p, 3)] if p == user(1)));
 }

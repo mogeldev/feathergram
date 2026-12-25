@@ -1,12 +1,12 @@
 # Feathergram
 
-A small, fast Telegram client for the desktop, written in Rust. It is one 10 MB program with no installer, no browser engine and almost no CPU use when idle.
+A small, fast Telegram client for the desktop, written in Rust. It is one 11 MB program with no installer, no browser engine and almost no CPU use when idle.
 
 This is an unofficial app. It is not made or endorsed by Telegram.
 
 ## Compared with Telegram Desktop
 
-Measured on one Windows 11 PC against Telegram Desktop 7.5.4. Both were signed in and showing their start screen.
+Measured with version 0.2 on one Windows 11 PC against Telegram Desktop 7.5.4. Both were signed in and showing their start screen.
 
 | | Feathergram | Telegram Desktop |
 |---|---|---|
@@ -20,13 +20,18 @@ Telegram Desktop does far more, and part of the difference pays for that. Openin
 ## What it does
 
 - Log in by QR code or phone number, with two-step passwords
-- Read and send messages, reply, edit, delete and react
-- See photos in the chat, save files, and send files
+- Read and send messages, reply, forward, edit, delete and react
+- Bold, italic, strikethrough and code
+- See photos, stickers and previews of GIFs and videos, paste pictures, send and save files
+- Play voice messages (Windows only)
+- Vote in polls, use forum topics, see who is in a group
+- Your chat folders and archive; mute, pin and archive chats
+- Drafts shared with your other devices
 - Find chats, people and messages
-- Notifications that respect muted chats, and a tray icon (Windows only)
+- Notifications that respect muted chats, a tray icon and start with Windows (Windows only)
 - Keep the login encrypted on disk (Windows only)
 
-Not included: calls, stories, secret chats, stickers as pictures, custom emoji, video playback and creating groups.
+Not included: calls, stories, secret chats, moving stickers and GIFs, custom emoji, video playback, recording voice messages, and creating groups, folders or polls.
 
 ## Get started
 

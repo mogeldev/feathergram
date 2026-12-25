@@ -9,8 +9,8 @@ mod windows {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::{null, null_mut};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::{io, slice, thread};
 
     use eframe::egui::{Context, ViewportCommand};
@@ -20,13 +20,24 @@ mod windows {
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
     use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    };
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     const APP_ID: &str = "TgClient";
+
+    use crate::voice::Sound;
+
+    /// Starts the app in the tray.
+    pub const HIDDEN: &str = "--hidden";
+    const AUTOSTART: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Also in installer/feathergram.iss, which cleans it up.
+    const AUTOSTART_NAME: &str = "Feathergram";
 
     /// Set by the menus' "Quit", closing the window only hides it.
     pub static QUIT: AtomicBool = AtomicBool::new(false);
@@ -152,16 +163,18 @@ mod windows {
 
     /// Lets the installer see that the app is running, see `AppMutex` in installer/feathergram.iss.
     pub fn announce() {
-        let name: Vec<u16> = "Feathergram\0".encode_utf16().collect();
+        let name = wide("Feathergram");
         // SAFETY: the name is zero-terminated. Windows drops the mutex when the app ends.
         unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     }
 
-    /// Without this Windows would silently drop our notifications.
-    pub fn register_notifications() {
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let key = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
-        let (name, value) = (wide("DisplayName"), wide("Feathergram"));
+    /// Zero-terminated, as Windows wants it.
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    fn set_registry(key: &str, name: &str, value: &str) {
+        let (key, name, value) = (wide(key), wide(name), wide(value));
         // SAFETY: all strings are zero-terminated and outlive the call.
         unsafe {
             RegSetKeyValueW(
@@ -173,6 +186,66 @@ mod windows {
                 (value.len() * 2) as u32,
             );
         }
+    }
+
+    /// Without this Windows would silently drop our notifications.
+    pub fn register_notifications() {
+        let key = format!("Software\\Classes\\AppUserModelId\\{APP_ID}");
+        set_registry(&key, "DisplayName", "Feathergram");
+    }
+
+    pub fn starts_with_windows() -> bool {
+        let (key, name) = (wide(AUTOSTART), wide(AUTOSTART_NAME));
+        // SAFETY: the strings are zero-terminated, and nothing is written without a buffer.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        result == 0
+    }
+
+    pub fn start_with_windows(on: bool) -> io::Result<()> {
+        if on {
+            let exe = std::env::current_exe()?;
+            let command = format!("\"{}\" {HIDDEN}", exe.display());
+            set_registry(AUTOSTART, AUTOSTART_NAME, &command);
+        } else {
+            let (key, name) = (wide(AUTOSTART), wide(AUTOSTART_NAME));
+            // SAFETY: both strings are zero-terminated and outlive the call.
+            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+        }
+        Ok(())
+    }
+
+    /// Windows reads from here while it plays.
+    static SOUND: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    // shortcut: from the start and without pausing, needs a real audio library for more
+    pub fn play_sound(new: Sound) {
+        stop_sound();
+        let mut sound = SOUND.lock().unwrap();
+        *sound = new.into_wav();
+        // SAFETY: a `Sound` is a complete WAV file, and the buffer stays until the sound is stopped.
+        unsafe {
+            PlaySoundW(
+                sound.as_ptr().cast(),
+                null_mut(),
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            );
+        }
+    }
+
+    pub fn stop_sound() {
+        // SAFETY: waits until Windows no longer uses the buffer, only then it is freed.
+        unsafe { PlaySoundW(null(), null_mut(), 0) };
+        *SOUND.lock().unwrap() = Vec::new();
     }
 
     pub fn notify(title: String, text: String, on_click: impl Fn() + Send + 'static) {
@@ -197,6 +270,8 @@ mod other {
     use std::process::Command;
 
     use eframe::egui::{Context, ViewportCommand};
+
+    use crate::voice::Sound;
 
     pub fn protect(bytes: &[u8]) -> io::Result<Vec<u8>> {
         Ok(bytes.to_vec())
@@ -228,6 +303,12 @@ mod other {
     }
 
     pub fn register_notifications() {}
+
+    pub fn play_sound(sound: Sound) {
+        drop(sound.into_wav());
+    }
+
+    pub fn stop_sound() {}
 
     pub fn notify(_: String, _: String, _: impl Fn() + Send + 'static) {}
 }

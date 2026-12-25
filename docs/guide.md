@@ -29,18 +29,29 @@ If either says that Feathergram is running, right-click its icon next to the clo
 | Search in a chat | Click the magnifier at the top right (Ctrl+F) |
 | Send a message | Press Enter or click the arrow; Shift+Enter starts a new line |
 | Send files | Click the paper clip (Windows only) or drag them into the window, add a caption if you like, press Enter |
-| Reply, react, copy, edit or delete | Point at the message and click **⋯** next to it |
+| Send a picture you copied, such as a screenshot | Press Ctrl+V in the text box, then Enter |
+| Write bold, italic, struck out or code | `**bold**`, `__italic__`, `~~struck out~~`, `` `code` ``; Ctrl+B and Ctrl+I do it for selected text |
+| Write several lines of code | Put ` ``` ` before and after them |
+| Reply, forward, react, copy, edit or delete | Point at the message and click **⋯** next to it |
+| Go to the message a reply answers | Click the quote |
+| See a photo in full size | Click it; click again or press Esc to close |
+| Mute, pin or archive a chat | Right-click it in the list |
+| See members and group info | Click the name at the top of the chat |
+| Switch between folders and the archive | Click their names above the list. You create folders in the official app |
 | Add to or take back a reaction | Click it below the message |
 | Save a photo | Click **⋯**, then **Save to Downloads** |
 | Save another file | Click its **Save** button |
-| Log out or quit | Click the three lines at the bottom left |
+| Start with Windows, log out or quit | Click the three lines at the bottom left |
 
 Good to know:
 
 - One tick means sent, two ticks mean read.
 - Messages sent within the same minute share one time below the last of them.
 - Deleting removes the message for everyone. The app asks first.
-- You can only edit messages without formatting such as bold text, because editing would remove it.
+- A few messages can't be edited here, because they have formatting that can't be typed, such as spoilers.
+- What you type is saved as a draft at Telegram after a short pause, so you can go on writing on your phone.
+- In a poll that isn't anonymous, others see your vote. The app tells you before you vote.
+- Moving stickers, GIFs and videos are shown as a still picture. Save videos and GIFs to watch them.
 - JPEG and PNG pictures up to 10 MB are sent as photos. Everything else is sent as a file.
 - If a message can't be sent, its text and files return to the text box.
 - Links only open web addresses. Hover over one to see where it leads.
