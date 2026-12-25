@@ -398,7 +398,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Telegram",
+        "Feathergram",
         options,
         Box::new(|cc| {
             let (event_tx, events) = channel();

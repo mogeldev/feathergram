@@ -1149,6 +1149,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "feathergram"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "grammers-client",
+ "grammers-session",
+ "image",
+ "jiff",
+ "qrcodegen",
+ "tauri-winrt-notification",
+ "tokio",
+ "tray-icon",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3469,22 +3485,6 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tg"
-version = "0.2.0"
-dependencies = [
- "eframe",
- "grammers-client",
- "grammers-session",
- "image",
- "jiff",
- "qrcodegen",
- "tauri-winrt-notification",
- "tokio",
- "tray-icon",
  "windows-sys 0.61.2",
 ]
 

@@ -1,4 +1,4 @@
-# tg-client
+# Feathergram
 
 A small, fast Telegram client for the desktop, written in Rust. It is one 10 MB program with no installer, no browser engine and almost no CPU use when idle.
 
@@ -10,7 +10,7 @@ This is an unofficial app. It is not made or endorsed by Telegram.
 
 Measured on one Windows 11 PC against Telegram Desktop 7.5.4. Both were signed in and showing their start screen.
 
-| | tg-client | Telegram Desktop |
+| | Feathergram | Telegram Desktop |
 |---|---|---|
 | Program size on disk | 9.7 MB | 279 MB |
 | Window appears | 0.19–0.25 s | 0.83–0.86 s |
@@ -35,8 +35,8 @@ Not included: calls, stories, secret chats, stickers as pictures, custom emoji, 
 You need [Rust](https://rustup.rs) 1.95 or newer. On Windows you also need Microsoft's C++ Build Tools.
 
 ```
-git clone https://github.com/mogeldev/tg-client
-cd tg-client
+git clone https://github.com/mogeldev/feathergram
+cd feathergram
 cargo run --release
 ```
 

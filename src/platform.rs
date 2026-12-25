@@ -110,7 +110,7 @@ mod windows {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Telegram")
+            .with_tooltip("Feathergram")
             .with_icon(Icon::from_rgba(rgba, size, size).ok()?)
             .build()
             .ok()?;
@@ -144,7 +144,7 @@ mod windows {
     pub fn register_notifications() {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let key = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
-        let (name, value) = (wide("DisplayName"), wide("Telegram"));
+        let (name, value) = (wide("DisplayName"), wide("Feathergram"));
         // SAFETY: all strings are zero-terminated and outlive the call.
         unsafe {
             RegSetKeyValueW(
