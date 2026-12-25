@@ -115,8 +115,10 @@ struct App {
     input: [String; 2],
     error: String,
     notice: Option<(String, Option<PathBuf>)>,
-    /// Question, button and what the button does.
-    confirm: Option<(&'static str, &'static str, Cmd)>,
+    /// Question, button and what the button does, `None` quits.
+    confirm: Option<(&'static str, &'static str, Option<Cmd>)>,
+    /// The user was told that messages are still on their way.
+    quit_anyway: bool,
     /// In the tray; egui keeps reporting the last focus state then.
     hidden: bool,
     /// Go to the tray at once, for the start with Windows.
@@ -168,6 +170,15 @@ impl Thread {
         }
     }
 
+    /// A chat that isn't open only needs its newest page, opening it loads that anew.
+    fn trim(&mut self) {
+        let extra = self.msgs.len().saturating_sub(PAGE);
+        if extra > 0 {
+            self.msgs.drain(..extra);
+            self.complete = false;
+        }
+    }
+
     /// Takes over what was typed on another device, unless something was typed here since.
     fn set_draft(&mut self, text: String) {
         let known = std::mem::replace(&mut self.draft, text.clone());
@@ -193,6 +204,11 @@ impl Account {
 
     fn chat(&mut self, peer: PeerId) -> Option<&mut Chat> {
         self.chats.iter_mut().find(|c| c.peer.id == peer)
+    }
+
+    /// Something is still on its way out, leaving now would drop it.
+    fn is_sending(&self) -> bool {
+        self.threads.values().any(|t| t.sending > 0)
     }
 
     fn stop_finding(&mut self) {
@@ -255,6 +271,7 @@ impl App {
             error: String::new(),
             notice: None,
             confirm: None,
+            quit_anyway: false,
             hidden: false,
             start_hidden: false,
             account: Account::default(),
@@ -267,12 +284,36 @@ impl App {
         let _ = self.cmd.send(cmd);
     }
 
+    fn hides_on_close(&self) -> bool {
+        #[cfg(windows)]
+        return self.tray.is_some() && !platform::QUIT.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn ask_before_closing(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.account.is_sending()
+            && !self.quit_anyway
+            && !self.hides_on_close()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            platform::show_window(ctx);
+            self.confirm = Some(("Messages are still being sent. Quit anyway?", "Quit", None));
+        }
+    }
+
     /// In a forum without a topic, the user gets to choose one.
     fn open_chat(&mut self, peer: PeerRef, name: String, topic: Option<i32>) {
         let account = &mut self.account;
         let mut known = account.chats.iter().chain(&account.people);
         let forum = known.any(|c| c.peer.id == peer.id && c.forum);
         let topic = if forum { topic } else { Some(0) };
+        if let Some(left) = account.open.as_ref().and_then(Open::place)
+            && let Some(thread) = account.threads.get_mut(&left)
+        {
+            thread.trim();
+        }
         account.open = Some(Open { peer, name, topic });
         account.stop_voice();
         account.photos.clear();
@@ -299,6 +340,7 @@ impl App {
             Event::Ask(step) => self.screen = Screen::Ask(step),
             Event::Ready => self.screen = Screen::Chats,
             Event::LoggedOut => {
+                account.stop_voice();
                 self.account = Account::default();
                 self.screen = Screen::Connecting;
             }
@@ -386,8 +428,13 @@ impl App {
                     }
                     None => {}
                 }
-                if let Some(thread) = account.threads.get_mut(&(chat.peer.id, msg.topic)) {
+                let place = (chat.peer.id, msg.topic);
+                let shown = account.open.as_ref().and_then(Open::place) == Some(place);
+                if let Some(thread) = account.threads.get_mut(&place) {
                     merge(&mut thread.msgs, vec![msg], false);
+                    if !shown {
+                        thread.trim();
+                    }
                 }
                 match account.chat(chat.peer.id) {
                     Some(known) => {
@@ -397,7 +444,14 @@ impl App {
                             known.last = chat.last;
                         }
                     }
-                    None => account.chats.push(chat),
+                    None => {
+                        // Our first message to somebody can come back without their name.
+                        let name = match &account.open {
+                            Some(open) if open.peer.id == chat.peer.id => open.name.clone(),
+                            _ => chat.name.clone(),
+                        };
+                        account.chats.push(Chat { name, ..chat });
+                    }
                 }
                 account.sort_chats();
             }
@@ -408,11 +462,10 @@ impl App {
                     chat.last.1 = msg.preview();
                 }
                 for old in account.message(peer, msg.id) {
-                    let quote = old.quote.take();
-                    *old = Msg {
-                        quote,
-                        ..msg.clone()
-                    };
+                    let mut new = msg.clone();
+                    new.keep_marks(old);
+                    new.quote = old.quote.take();
+                    *old = new;
                 }
             }
             Event::Deleted(channel, ids) => {
@@ -442,9 +495,7 @@ impl App {
                 for msg in account.message(peer, id) {
                     let mut new = new.clone();
                     if min {
-                        for r in &mut new {
-                            r.mine = msg.reactions.iter().any(|o| o.mine && o.emoji == r.emoji);
-                        }
+                        backend::keep_mine(&mut new, &msg.reactions);
                     }
                     msg.reactions = new;
                 }
@@ -467,17 +518,14 @@ impl App {
                 thread.restore(message);
                 self.error = format!("Not sent, it is back in the text box: {e}");
             }
-            Event::Found(peer, mut msgs) => {
-                if let Some(open) = &account.open
-                    && open.peer.id == peer
-                {
-                    // Telegram searches all topics.
-                    msgs.retain(|m| open.topic == Some(m.topic));
+            // Answers that come late, after the search or the place was left, are dropped.
+            Event::Found(place, msgs) => {
+                if account.searching && account.open.as_ref().and_then(Open::place) == Some(place) {
                     account.results = Some(msgs);
                 }
             }
-            Event::Around(peer, id, msgs) => {
-                if account.open.as_ref().is_some_and(|o| o.peer.id == peer) {
+            Event::Around(place, id, msgs) => {
+                if account.open.as_ref().and_then(Open::place) == Some(place) {
                     account.stop_searching();
                     account.results = Some(msgs);
                     account.jump = Some(id);
@@ -502,8 +550,11 @@ impl App {
                 }
             }
             Event::Folders(folders) => {
-                if matches!(account.tab, Tab::Folder(i) if i >= folders.len()) {
-                    account.tab = Tab::All;
+                // The same folder stays selected when they are reordered elsewhere.
+                if let Tab::Folder(i) = account.tab {
+                    let chosen = account.folders[i].id;
+                    let now = folders.iter().position(|f| f.id == chosen);
+                    account.tab = now.map_or(Tab::All, Tab::Folder);
                 }
                 account.folders = folders;
             }
@@ -568,11 +619,13 @@ impl App {
                     };
                 }
             }
-            Event::People(people) => {
-                if people.is_empty() {
-                    self.notice = Some(("Nobody found with that name".into(), None));
+            Event::People(query, people) => {
+                if account.filter.trim() == query {
+                    if people.is_empty() {
+                        self.notice = Some(("Nobody found with that name".into(), None));
+                    }
+                    account.people = people;
                 }
-                account.people = people;
             }
             Event::Photo(peer, id, image) => {
                 if let Some(image) = image
@@ -644,14 +697,15 @@ impl eframe::App for App {
         }
         self.show_toasts();
         self.tick(ctx);
+        // Here and not in `ui`, which doesn't run while the window is hidden.
+        self.ask_before_closing(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.hidden = false;
         #[cfg(windows)]
         if (std::mem::take(&mut self.start_hidden) || ui.input(|i| i.viewport().close_requested()))
-            && self.tray.is_some()
-            && !platform::QUIT.load(std::sync::atomic::Ordering::Relaxed)
+            && self.hides_on_close()
         {
             self.hidden = true;
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
@@ -696,6 +750,14 @@ fn icon() -> (Vec<u8>, u32) {
 fn main() -> eframe::Result {
     #[cfg(windows)]
     platform::announce();
+    // Before there is a window: closing a second one would only hide it next to the clock.
+    let _lock = match backend::lock() {
+        Ok(lock) => lock,
+        Err(e) => {
+            platform::alert(&e.to_string());
+            return Ok(());
+        }
+    };
     let (rgba, size) = icon();
     let window_icon = egui::IconData {
         rgba,

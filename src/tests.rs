@@ -28,6 +28,7 @@ fn msg(id: i32, text: &str) -> Msg {
         poll: None,
         file: None,
         reactions: vec![],
+        min_reactions: false,
         time: String::new(),
     }
 }
@@ -439,11 +440,12 @@ fn search_people_and_messages() {
     d.find("chat2");
     d.enter(Modifiers::NONE);
     assert!(matches!(&d.sent()[..], [Cmd::FindPeople(q)] if q == "CHAT2"));
-    d.apply(Event::People(vec![Chat {
-        name: "New Person @new".into(),
+    let found = Chat {
+        last: (0, "@new".into()),
         ..chat(9, 0, 0)
-    }]));
-    d.click("New Person @new");
+    };
+    d.apply(Event::People("CHAT2".into(), vec![found]));
+    d.click("chat9");
     assert!(matches!(&d.sent()[..], [Cmd::Load { peer, .. }] if *peer == user(9)));
 
     d.frame(vec![]);
@@ -460,10 +462,10 @@ fn search_people_and_messages() {
     );
     d.type_text("word");
     d.enter(Modifiers::NONE);
-    assert!(matches!(&d.sent()[..], [Cmd::SearchChat(p, q)] if *p == user(9) && q == "word"));
-    d.apply(Event::Found(user(1).id, vec![msg(1, "wrong chat")]));
+    assert!(matches!(&d.sent()[..], [Cmd::SearchChat(p, 0, q)] if *p == user(9) && q == "word"));
+    d.apply(Event::Found((user(1).id, 0), vec![msg(1, "wrong chat")]));
     assert!(d.app.account.results.is_none());
-    d.apply(Event::Found(user(9).id, vec![msg(4, "a word")]));
+    d.apply(Event::Found((user(9).id, 0), vec![msg(4, "a word")]));
     d.frame(vec![]);
     d.find("a word");
     d.click("Close search");
@@ -750,7 +752,7 @@ fn quotes_lead_to_the_original() {
     d.click("» quote3");
     assert!(matches!(d.sent()[..], [Cmd::Around(_, 0, 3)]));
     let around = (1..50).map(|id| msg(id, &format!("old{id}"))).collect();
-    d.apply(Event::Around(user(1).id, 3, around));
+    d.apply(Event::Around((user(1).id, 0), 3, around));
     d.frame(vec![]);
     d.frame(vec![]);
     let y = d.find("old3").y;
@@ -764,7 +766,7 @@ fn quotes_lead_to_the_original() {
 fn search_results_lead_into_the_chat() {
     let mut d = Driver::with_chat(vec![msg(100, "now")]);
     d.key(Key::F, Modifiers::COMMAND);
-    d.apply(Event::Found(user(1).id, vec![msg(5, "found")]));
+    d.apply(Event::Found((user(1).id, 0), vec![msg(5, "found")]));
     d.click("Show in chat");
     assert!(matches!(d.sent()[..], [Cmd::Around(_, 0, 5)]));
 }
@@ -836,7 +838,7 @@ fn pictures_open_large() {
     d.frame(vec![]);
     d.sent();
     d.click_icon("[photo]");
-    assert!(matches!(d.sent()[..], [Cmd::View(4, _)]));
+    assert!(matches!(d.sent()[..], [Cmd::View(_, 4, _)]));
     let image = || egui::ColorImage::filled([40, 30], Color32::RED);
     d.apply(Event::View(9, Some(image())));
     assert!(
@@ -870,6 +872,7 @@ fn polls() {
         closed: false,
         public: false,
         can_undo: true,
+        min: false,
     };
     let with = |poll: &Poll| {
         Driver::with_chat(vec![Msg {
@@ -979,11 +982,18 @@ fn forums_have_topics() {
     d.type_text("hi");
     d.enter(Modifiers::NONE);
     assert!(matches!(&d.sent()[..], [Cmd::Send(_, 40, m)] if m.text == "hi"));
-    // Telegram searches the whole group.
-    let found = vec![in_topic(7, 1, "hit"), in_topic(8, 40, "hit too")];
-    d.apply(Event::Found(forum.id, found));
+    d.frame(vec![]);
+    d.key(Key::F, Modifiers::COMMAND);
+    d.type_text("hit");
+    d.enter(Modifiers::NONE);
+    assert!(matches!(&d.sent()[..], [Cmd::SearchChat(_, 40, q)] if q == "hit"));
+    // The answer for a topic that was left is of no use.
+    d.apply(Event::Found((forum.id, 1), vec![in_topic(7, 1, "hit")]));
+    assert!(d.app.account.results.is_none());
+    d.apply(Event::Around((forum.id, 1), 7, vec![in_topic(7, 1, "hit")]));
+    assert!(d.app.account.results.is_none());
+    d.apply(Event::Found(place, vec![in_topic(8, 40, "hit too")]));
     assert_eq!(d.app.account.results.as_ref().unwrap().len(), 1);
-    d.apply(Event::Found(forum.id, vec![]));
     d.app.account.stop_searching();
     d.click_icon("All topics");
     d.frame(vec![]);
@@ -1033,7 +1043,7 @@ fn voice_messages_play_and_stop() {
         Ok(sound)
     };
     d.click("Play voice message (1:15)");
-    assert!(matches!(d.sent()[..], [Cmd::Voice(1, _)]));
+    assert!(matches!(d.sent()[..], [Cmd::Voice(_, 1, _)]));
     d.apply(Event::Voice(2, sound(9.0)));
     assert!(
         matches!(d.app.account.voice, Some((1, None))),
@@ -1063,4 +1073,155 @@ fn profile_pictures_load_once() {
     d.frame(vec![]);
     d.frame(vec![]);
     assert!(matches!(d.sent()[..], [Cmd::Avatar(p, 3)] if p == user(1)));
+}
+
+#[test]
+fn old_messages_on_screen_mark_nothing_read() {
+    let mut d = Driver::with_chat(vec![msg(100, "now")]);
+    d.apply(Event::Around((user(1).id, 0), 3, vec![msg(3, "long ago")]));
+    d.apply(Event::New(chat(1, 200, 1), msg(101, "unseen")));
+    d.frame(vec![]);
+    d.frame(vec![]);
+    assert!(d.sent().is_empty());
+    assert_eq!(d.app.account.chat(user(1).id).unwrap().unread, 1);
+    d.click("Back to the newest messages");
+    d.frame(vec![]);
+    assert!(matches!(d.sent()[..], [Cmd::Read(_, 0, _)]));
+}
+
+/// A frame in which the window was asked to close. `true` if the app kept it open.
+fn close(d: &mut Driver) -> bool {
+    let ctx = d.app.ui.1.clone();
+    let mut input = RawInput::default();
+    let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+    window.events.push(egui::ViewportEvent::Close);
+    // As eframe does it, the logic first and then the window.
+    let mut output = ctx.run_ui(input, |ui| {
+        d.app.ask_before_closing(ui.ctx());
+        d.app.window_ui(ui);
+    });
+    output.textures_delta.clear();
+    output.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose)
+}
+
+#[test]
+fn closing_while_sending_asks_first() {
+    let mut d = Driver::with_chat(vec![]);
+    assert!(!close(&mut d), "nothing to lose");
+    d.type_text("on its way");
+    d.enter(Modifiers::NONE);
+    assert!(close(&mut d));
+    d.click("Cancel");
+    assert!(d.app.confirm.is_none() && !d.app.quit_anyway);
+    // Logging out would drop it just the same.
+    d.click_icon("Menu");
+    d.click("Log out");
+    d.find("Messages are still being sent and would be lost. Log out anyway?");
+    d.click("Cancel");
+    assert!(close(&mut d), "asks again");
+    d.click("Quit");
+    assert!(!close(&mut d), "told and confirmed");
+}
+
+#[test]
+fn a_new_person_keeps_their_name() {
+    let mut d = Driver::new();
+    d.app.open_chat(user(9), "New Person".into(), None);
+    // What comes back for a first private message has no names.
+    let nameless = Chat {
+        name: "Unknown".into(),
+        ..chat(9, 100, 0)
+    };
+    d.apply(Event::New(nameless, msg(1, "hi")));
+    assert_eq!(d.app.account.chats[0].name, "New Person");
+}
+
+#[test]
+fn chats_that_are_not_open_keep_one_page() {
+    let many = (1..=200).map(|id| msg(id, "x")).collect();
+    let mut d = Driver::with_chat(many);
+    let place = (user(1).id, 0);
+    d.apply(Event::New(chat(1, 200, 0), msg(201, "still open")));
+    assert_eq!(d.app.account.threads[&place].msgs.len(), 201);
+    d.app.open_chat(user(2), "chat2".into(), None);
+    for id in 202..300 {
+        d.apply(Event::New(chat(1, 300, 1), msg(id, "y")));
+    }
+    let thread = &d.app.account.threads[&place];
+    assert_eq!(thread.msgs.len(), PAGE);
+    assert_eq!(thread.msgs.last().unwrap().id, 299);
+    assert!(!thread.complete, "the older ones can be loaded again");
+}
+
+#[test]
+fn late_answers_are_dropped() {
+    let mut d = Driver::with_chat(vec![msg(1, "hello")]);
+    d.key(Key::F, Modifiers::COMMAND);
+    d.key(Key::Escape, Modifiers::NONE);
+    d.apply(Event::Found((user(1).id, 0), vec![msg(5, "old hit")]));
+    assert!(d.app.account.results.is_none());
+    d.apply(Event::People("gone".into(), vec![chat(9, 0, 0)]));
+    assert!(d.app.account.people.is_empty());
+}
+
+#[test]
+fn edits_keep_our_marks() {
+    let answer = |mine| Answer {
+        text: "yes".into(),
+        option: b"yes".to_vec(),
+        voters: 1,
+        mine,
+        correct: false,
+    };
+    let marked = |mine, min| Msg {
+        reactions: vec![Reaction {
+            emoji: "🔥".into(),
+            count: 1,
+            mine,
+        }],
+        min_reactions: min,
+        poll: Some(Poll {
+            id: 1,
+            question: "Pizza?".into(),
+            answers: vec![answer(mine)],
+            total: 1,
+            multiple: false,
+            quiz: false,
+            closed: false,
+            public: false,
+            can_undo: true,
+            min,
+        }),
+        ..msg(1, "edited")
+    };
+    let mut d = Driver::with_chat(vec![marked(true, false)]);
+    let mine = |d: &Driver| {
+        let msg = &d.app.account.threads[&(user(1).id, 0)].msgs[0];
+        let poll = msg.poll.as_ref().unwrap();
+        (msg.reactions[0].mine, poll.answers[0].mine)
+    };
+    // A copy made for everybody.
+    d.apply(Event::Edited(user(1).id, marked(false, true)));
+    assert_eq!(mine(&d), (true, true));
+    // One that knows we took both back.
+    d.apply(Event::Edited(user(1).id, marked(false, false)));
+    assert_eq!(mine(&d), (false, false));
+}
+
+#[test]
+fn the_chosen_folder_stays_when_reordered() {
+    let folder = |id, name: &str| Folder {
+        id,
+        name: name.into(),
+        ..Default::default()
+    };
+    let mut d = Driver::new();
+    d.apply(Event::Folders(vec![folder(2, "Work"), folder(3, "Home")]));
+    d.app.account.tab = Tab::Folder(1);
+    d.apply(Event::Folders(vec![folder(3, "Home"), folder(2, "Work")]));
+    assert!(d.app.account.tab == Tab::Folder(0));
+    d.apply(Event::Folders(vec![folder(2, "Work")]));
+    assert!(d.app.account.tab == Tab::All, "it was deleted");
 }

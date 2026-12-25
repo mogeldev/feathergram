@@ -25,7 +25,7 @@ window  ◄─ Event ─  Telegram thread
 ## Decisions worth knowing
 
 - **Drawing happens only when something changes.** After sending an `Event`, the Telegram thread asks for a redraw. The test `idle_costs_nothing` guards this.
-- **Text messages go through one queue**, so they arrive in the order they were typed. Messages with files are sent separately, so a big upload doesn't hold up the text.
+- **Text messages go through one queue per chat**, so they arrive in the order they were typed and a slow-mode group doesn't delay other chats. Messages with files are sent separately, so a big upload doesn't hold up the text.
 - **Nothing typed gets lost.** A failed message returns to the text box, even if you have typed something else since. See `Thread::restore`.
 - **Message pages are merged by id** (`merge` in `main.rs`). Reloading a chat drops older messages that would leave a gap.
 - **Logging out** ends the async runtime and with it every running task, then starts over. All state of the account is in the `Account` struct, which is replaced as a whole.
@@ -39,6 +39,7 @@ Search the code for `shortcut:` to find them:
 - Every loaded message is laid out on each redraw. Very long scrollbacks may get slow.
 - Photos stay in memory until you leave the chat, profile pictures until you log out.
 - A forum shows its first 100 topics.
+- Search in a forum topic looks at no more than 1000 matches from the whole forum.
 - Voice messages play from the start, without pausing.
 
 ## Tests

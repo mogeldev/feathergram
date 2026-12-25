@@ -143,9 +143,16 @@ impl App {
             });
             if dialog.should_close()
                 && let Some((_, _, cmd)) = self.confirm.take()
-                && confirmed
             {
-                self.send(cmd);
+                match cmd {
+                    Some(cmd) if confirmed => self.send(cmd),
+                    Some(_) => {}
+                    None if confirmed => {
+                        self.quit_anyway = true;
+                        platform::quit(ui.ctx());
+                    }
+                    None => platform::stay(),
+                }
             }
         }
         match self.screen {
@@ -260,9 +267,11 @@ impl App {
                         }
                     }
                     if ui.button("Log out").clicked() {
-                        let question =
-                            "Log out on this computer? You will need your phone to log in again.";
-                        self.confirm = Some((question, "Log out", Cmd::LogOut));
+                        let question = match account.is_sending() {
+                            true => "Messages are still being sent and would be lost. Log out anyway?",
+                            false => "Log out on this computer? You will need your phone to log in again.",
+                        };
+                        self.confirm = Some((question, "Log out", Some(Cmd::LogOut)));
                     }
                     if ui.button("Quit").clicked() {
                         platform::quit(ui.ctx());
@@ -383,7 +392,8 @@ impl App {
             return;
         };
         let read_by_them = self.account.chat(peer.id).map_or(0, |c| c.read_by_them);
-        if ui.input(|i| i.focused) {
+        // Not while old messages are shown, the new ones are not on screen then.
+        if ui.input(|i| i.focused) && self.account.results.is_none() {
             self.mark_read(peer, place);
         }
         self.composer_ui(ui, peer, place, &mut actions);
@@ -489,19 +499,19 @@ impl App {
                 }
                 Action::View(id, picture) => {
                     self.account.viewer = Some((id, None));
-                    self.send(Cmd::View(id, picture));
+                    self.send(Cmd::View(peer, id, picture));
                 }
                 Action::Play(id, media) => {
                     let stop = self.account.voice.is_some_and(|v| v.0 == id);
                     self.account.stop_voice();
                     if !stop {
                         self.account.voice = Some((id, None));
-                        self.send(Cmd::Voice(id, media));
+                        self.send(Cmd::Voice(peer, id, media));
                     }
                 }
                 Action::Delete(id) => {
                     let question = "Delete this message for everyone?";
-                    self.confirm = Some((question, "Delete", Cmd::Delete(peer, id)));
+                    self.confirm = Some((question, "Delete", Some(Cmd::Delete(peer, id))));
                 }
                 Action::Open(url) => ui.ctx().open_url(OpenUrl::new_tab(url)),
                 Action::Save(name) => self.notice = Some((format!("Saving {name}…"), None)),
@@ -778,9 +788,13 @@ impl App {
                             .desired_width(160.0),
                     );
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                    if edit.lost_focus() && enter && !account.query.trim().is_empty() {
+                    if edit.lost_focus()
+                        && enter
+                        && !account.query.trim().is_empty()
+                        && let Some(topic) = open.topic
+                    {
                         let query = account.query.trim().to_string();
-                        actions.push(Action::Do(Cmd::SearchChat(peer, query)));
+                        actions.push(Action::Do(Cmd::SearchChat(peer, topic, query)));
                     }
                     if let Some(results) = &account.results {
                         ui.weak(format!("{} found", results.len()));
@@ -1265,7 +1279,7 @@ fn message_ui(
                         }
                         if look.photo.is_none() && ui.is_rect_visible(rect) {
                             load_photo = true;
-                            let cmd = Cmd::Photo(peer.id, msg.id, picture.clone());
+                            let cmd = Cmd::Photo(peer, msg.id, picture.clone());
                             actions.push(Action::Do(cmd));
                         }
                     }
@@ -1293,7 +1307,8 @@ fn message_ui(
                     (Kind::File | Kind::Voice(_), Some((media, name))) => {
                         if ui.button(format!("Save {}", msg.tag)).clicked() {
                             actions.push(Action::Save(name.clone()));
-                            actions.push(Action::Do(Cmd::Save(media.clone(), name.clone())));
+                            let cmd = Cmd::Save(peer, msg.id, media.clone(), name.clone());
+                            actions.push(Action::Do(cmd));
                         }
                     }
                     _ => {
@@ -1455,7 +1470,8 @@ fn menu_ui(ui: &mut egui::Ui, peer: PeerRef, msg: &Msg, actions: &mut Vec<Action
         && ui.button("Save to Downloads").clicked()
     {
         actions.push(Action::Save(name.clone()));
-        actions.push(Action::Do(Cmd::Save(media.clone(), name.clone())));
+        let cmd = Cmd::Save(peer, msg.id, media.clone(), name.clone());
+        actions.push(Action::Do(cmd));
     }
     if msg.out {
         if !msg.text.is_empty() {

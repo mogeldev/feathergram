@@ -52,7 +52,7 @@ Good to know:
 - What you type is saved as a draft at Telegram after a short pause, so you can go on writing on your phone.
 - In a poll that isn't anonymous, others see your vote. The app tells you before you vote.
 - Moving stickers, GIFs and videos are shown as a still picture. Save videos and GIFs to watch them.
-- JPEG and PNG pictures up to 10 MB are sent as photos. Everything else is sent as a file.
+- JPEG and PNG pictures up to 10 MB are sent as photos, unless they are very large, long or narrow. Everything else is sent as a file.
 - If a message can't be sent, its text and files return to the text box.
 - Links only open web addresses. Hover over one to see where it leads.
 

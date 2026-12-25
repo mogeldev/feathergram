@@ -18,7 +18,7 @@ use grammers_session::types::{PeerId, PeerInfo, PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use jiff::tz::TimeZone;
 use qrcodegen::{QrCode, QrCodeEcc};
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::sleep;
 
 use crate::markup::{self, Style};
@@ -96,15 +96,15 @@ pub enum Cmd {
     /// The id of the picture, for the chat list.
     Avatar(PeerRef, i64),
     /// A picture in full size.
-    View(i32, Picture),
-    Voice(i32, Box<Media>),
+    View(PeerRef, i32, Picture),
+    Voice(PeerRef, i32, Box<Media>),
     Delete(PeerRef, i32),
     /// `None` takes the reaction back.
     React(PeerRef, i32, Option<String>),
-    SearchChat(PeerRef, String),
+    SearchChat(PeerRef, i32, String),
     FindPeople(String),
-    Photo(PeerId, i32, Picture),
-    Save(Box<Media>, String),
+    Photo(PeerRef, i32, Picture),
+    Save(PeerRef, i32, Box<Media>, String),
     LogOut,
 }
 
@@ -130,7 +130,7 @@ pub enum Event {
     },
     HistoryFailed(Place, String),
     /// The messages around the one with this id.
-    Around(PeerId, i32, Vec<Msg>),
+    Around(Place, i32, Vec<Msg>),
     New(Chat, Msg),
     Edited(PeerId, Msg),
     Deleted(Option<PeerId>, Vec<i32>),
@@ -149,8 +149,9 @@ pub enum Event {
     Avatar(PeerId, ColorImage),
     View(i32, Option<ColorImage>),
     Voice(i32, Result<Sound, String>),
-    Found(PeerId, Vec<Msg>),
-    People(Vec<Chat>),
+    Found(Place, Vec<Msg>),
+    /// With what was searched for.
+    People(String, Vec<Chat>),
     Photo(PeerId, i32, Option<ColorImage>),
 }
 
@@ -187,6 +188,7 @@ pub struct Chat {
 /// One of the user's own chat folders.
 #[derive(Default)]
 pub struct Folder {
+    pub id: i32,
     pub name: String,
     pub include: Vec<PeerId>,
     pub exclude: Vec<PeerId>,
@@ -261,6 +263,8 @@ pub struct Poll {
     /// Everybody can see who voted for what.
     pub public: bool,
     pub can_undo: bool,
+    /// Came without what we chose.
+    pub min: bool,
 }
 
 impl Poll {
@@ -327,10 +331,35 @@ pub struct Msg {
     /// What to download and under which name.
     pub file: Option<(Box<Media>, String)>,
     pub reactions: Vec<Reaction>,
+    /// The reactions don't say which are ours.
+    pub min_reactions: bool,
     pub time: String,
 }
 
+/// For a copy of the reactions made for everybody: ours stay as we know them.
+pub fn keep_mine(new: &mut [Reaction], old: &[Reaction]) {
+    for r in new {
+        r.mine = old.iter().any(|o| o.mine && o.emoji == r.emoji);
+    }
+}
+
 impl Msg {
+    /// An edited message can come without what we chose ourselves.
+    pub fn keep_marks(&mut self, old: &Msg) {
+        if self.min_reactions {
+            keep_mine(&mut self.reactions, &old.reactions);
+        }
+        if let (Some(poll), Some(old)) = (&mut self.poll, &old.poll)
+            && poll.min
+        {
+            for answer in &mut poll.answers {
+                if let Some(old) = old.answers.iter().find(|a| a.option == answer.option) {
+                    (answer.mine, answer.correct) = (old.mine, old.correct);
+                }
+            }
+        }
+    }
+
     pub fn snippet(&self) -> String {
         let text = if self.text.is_empty() {
             &self.tag
@@ -601,14 +630,50 @@ fn base64url(bytes: &[u8]) -> String {
     out
 }
 
-/// Runs until the user logs out.
-async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
+fn data_dir() -> io::Result<PathBuf> {
     let dir = home()?.join(".tg-client");
     private_dir(&dir)?;
-    let lock = fs::File::create(dir.join("lock"))?;
-    lock.try_lock()
-        .map_err(|_| "The app is already running, look for its icon next to the clock")?;
+    Ok(dir)
+}
 
+/// Keeps a second copy of the app out, for as long as the file is kept.
+pub fn lock() -> Result<fs::File, Error> {
+    let lock = fs::File::create(data_dir()?.join("lock"))?;
+    lock.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => {
+            "The app is already running, look for its icon next to the clock".into()
+        }
+        fs::TryLockError::Error(e) => Error::from(e),
+    })?;
+    Ok(lock)
+}
+
+/// Telegram no longer takes this login, for example because it was ended on the phone.
+fn revoked(e: &InvocationError) -> bool {
+    matches!(e, InvocationError::Rpc(e) if e.code == 401)
+}
+
+/// Such a login is thrown away like after logging out here, so nothing of it stays on screen.
+fn ended(login_file: &Path, ui: &Ui) -> Result<(), Error> {
+    ui.error("Telegram ended this login, please log in again");
+    Ok(fs::remove_file(login_file)?)
+}
+
+/// Sends one chat's texts one after another, so they arrive in the order they were typed.
+/// A queue for each chat: one that has to wait, as in slow mode, doesn't hold back the others.
+fn outbox(client: Client, ui: Ui) -> UnboundedSender<(PeerRef, i32, Outgoing)> {
+    let (outbox, mut queue) = unbounded_channel::<(PeerRef, i32, Outgoing)>();
+    tokio::spawn(async move {
+        while let Some((peer, topic, message)) = queue.recv().await {
+            deliver(&client, &ui, peer, topic, message).await;
+        }
+    });
+    outbox
+}
+
+/// Runs until the user logs out.
+async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
+    let dir = data_dir()?;
     let api_file = dir.join("api");
     let login_file = dir.join("login");
     // Version 0.1 stored the key as plain text.
@@ -659,18 +724,30 @@ async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
         let _ = fs::remove_file(dir.join(old));
     }
     // The update stream needs to know who we are.
-    let me = Peer::User(client.get_me().await?);
+    let me = loop {
+        match client.get_me().await {
+            Ok(me) => break Peer::User(me),
+            Err(e) if revoked(&e) => return ended(&login_file, ui),
+            // The network can drop right after logging in, the app must not stop for that.
+            Err(e) => {
+                ui.error(e);
+                sleep(RETRY).await;
+            }
+        }
+    };
     handle.session.cache_peer(PeerInfo::from(&me)).await?;
     ui.send(Event::Ready);
     let my_id = me.id();
 
     let mut updates = client.stream_updates(updates, Default::default()).await?;
-    tokio::spawn({
+    // Only returns once the login is no longer good.
+    let mut listening = tokio::spawn({
         let (client, ui) = (client.clone(), ui.clone());
         async move {
             loop {
                 match updates.next().await {
                     Ok(update) => on_update(update, &client, &ui, me.id()).await,
+                    Err(e) if revoked(&e) => return,
                     Err(e) => {
                         ui.error(e);
                         sleep(RETRY).await;
@@ -682,29 +759,31 @@ async fn run(cmds: &mut UnboundedReceiver<Cmd>, ui: &Ui) -> Result<(), Error> {
     tokio::spawn(load_chats(client.clone(), ui.clone()));
     tokio::spawn(load_folders(client.clone(), ui.clone(), my_id));
 
-    // One task sends all text, so messages arrive in the order they were typed.
-    let (outbox, mut queue) = unbounded_channel::<(PeerRef, i32, Outgoing)>();
-    tokio::spawn({
-        let (client, ui) = (client.clone(), ui.clone());
-        async move {
-            while let Some((peer, topic, message)) = queue.recv().await {
-                deliver(&client, &ui, peer, topic, message).await;
+    let mut outboxes = HashMap::new();
+    loop {
+        let cmd = tokio::select! {
+            cmd = cmds.recv() => cmd,
+            done = &mut listening => {
+                done?;
+                return ended(&login_file, ui);
             }
-        }
-    });
-
-    while let Some(cmd) = cmds.recv().await {
+        };
+        let Some(cmd) = cmd else { break };
         let (client, ui) = (client.clone(), ui.clone());
         match cmd {
             Cmd::Send(peer, topic, message) if message.files.is_empty() => {
+                let outbox = outboxes
+                    .entry(peer.id)
+                    .or_insert_with(|| outbox(client, ui));
                 outbox.send((peer, topic, message))?
             }
             Cmd::LogOut => match client.sign_out().await {
-                Ok(_) => {
+                // A login that is already gone counts as logged out.
+                Err(e) if !revoked(&e) => ui.error(format!("Still logged in: {e}")),
+                _ => {
                     fs::remove_file(&login_file)?;
                     return Ok(());
                 }
-                Err(e) => ui.error(format!("Still logged in: {e}")),
             },
             cmd => {
                 let handle = handle.clone();
@@ -761,7 +840,7 @@ async fn perform(
             if page.iter().all(|m| m.id != id) {
                 return Err("That message no longer exists".into());
             }
-            ui.send(Event::Around(peer.id, id, page));
+            ui.send(Event::Around((peer.id, topic), id, page));
         }
         Cmd::Forward { from, id, to, name } => {
             let sent = client.forward_messages(to, &[id], from).await?;
@@ -869,16 +948,27 @@ async fn perform(
                 ui.send(Event::Avatar(peer.id, image));
             }
         }
-        Cmd::View(id, picture) => {
-            let image = picture.load(client).await;
+        Cmd::View(peer, id, picture) => {
+            let mut image = picture.load(client).await;
+            if let Err(e) = &image
+                && let Some(picture) = fresh(client, ui, peer, id, e).await.and_then(|m| m.large)
+            {
+                image = picture.load(client).await;
+            }
             if let Err(e) = &image {
                 ui.error(format!("Photo not loaded: {e}"));
             }
             ui.send(Event::View(id, image.ok()));
         }
-        Cmd::Voice(id, media) => {
+        Cmd::Voice(peer, id, media) => {
+            let mut bytes = download(client, &*media).await;
+            if let Err(e) = &bytes
+                && let Some((media, _)) = fresh(client, ui, peer, id, e).await.and_then(|m| m.file)
+            {
+                bytes = download(client, &*media).await;
+            }
             let sound = async {
-                let bytes = download(client, &*media).await?;
+                let bytes = bytes?;
                 tokio::task::spawn_blocking(move || voice::decode(&bytes)).await?
             };
             let sound = sound.await.map_err(|e| e.to_string());
@@ -894,16 +984,25 @@ async fn perform(
             client.send_reactions(peer, id, reaction).await?;
             refresh(client, ui, peer, id).await?;
         }
-        Cmd::SearchChat(peer, query) => {
+        Cmd::SearchChat(peer, topic, query) => {
             let mut found = client.search_messages(peer).query(&query);
             let mut page = Vec::new();
+            // Telegram searches every topic of a forum, so read on until this one has a page.
+            // shortcut: gives up after 1000 matches of the whole forum, ask Telegram for one topic
+            // (top_msg_id of messages.Search) if quiet topics come up short
+            let mut left = 1000;
             while page.len() < PAGE
+                && left > 0
                 && let Some(message) = found.next().await?
             {
-                page.push(to_msg(&message));
+                left -= 1;
+                let message = to_msg(&message);
+                if message.topic == topic {
+                    page.push(message);
+                }
             }
             page.reverse();
-            ui.send(Event::Found(peer.id, page));
+            ui.send(Event::Found((peer.id, topic), page));
         }
         Cmd::FindPeople(query) => {
             let tl::enums::contacts::Found::Found(found) = client
@@ -920,28 +1019,39 @@ async fn perform(
                 handle.session.cache_peer(PeerInfo::from(&peer)).await?;
                 if let Some(peer_ref) = peer.to_ref().await? {
                     let mut chat = chat(peer_ref, Some(&peer));
+                    // Under the name, so the name stays right if a chat starts with them.
                     if let Some(username) = peer.username() {
-                        chat.name += &format!(" @{username}");
+                        chat.last.1 = format!("@{username}");
                     }
                     people.push(chat);
                 }
             }
-            ui.send(Event::People(people));
+            ui.send(Event::People(query, people));
         }
         Cmd::Photo(peer, id, size) => {
-            let image = size.load(client).await;
+            let mut image = size.load(client).await;
+            if let Err(e) = &image
+                && let Some((size, _)) = fresh(client, ui, peer, id, e).await.and_then(|m| m.photo)
+            {
+                image = size.load(client).await;
+            }
             if let Err(e) = &image {
                 ui.error(format!("Photo not loaded: {e}"));
             }
-            ui.send(Event::Photo(peer, id, image.ok()));
+            ui.send(Event::Photo(peer.id, id, image.ok()));
         }
-        Cmd::Save(media, name) => {
+        Cmd::Save(peer, id, media, name) => {
             let dir = home()?.join("Downloads");
             fs::create_dir_all(&dir)?;
             // Under a unique temporary name until complete, so nobody opens half a file.
             let unique = jiff::Timestamp::now().as_nanosecond();
             let part = dir.join(format!("{name}.{unique}.part"));
-            let saved = client.download_media(&*media, &part).await;
+            let mut saved = client.download_media(&*media, &part).await;
+            if let Err(e) = &saved
+                && let Some((media, _)) = fresh(client, ui, peer, id, e).await.and_then(|m| m.file)
+            {
+                saved = client.download_media(&*media, &part).await;
+            }
             let path = free_path(&dir, &name);
             if let Err(e) = saved
                 .map_err(Error::from)
@@ -982,7 +1092,11 @@ async fn try_deliver(
 ) -> Result<(), Error> {
     let text = |message: &Outgoing| {
         let (text, entities) = markup::parse(message.text.trim());
-        InputMessage::new().text(text).fmt_entities(entities)
+        // The library leaves link previews off, also when editing a message that has one.
+        InputMessage::new()
+            .text(text)
+            .fmt_entities(entities)
+            .link_preview(true)
     };
     if let Some(id) = message.edit {
         return match client.edit_message(peer, id, text(message)).await {
@@ -1016,8 +1130,10 @@ async fn try_deliver(
             }
             Some(Attachment::Picture(image)) => {
                 let image = image.clone();
+                let [width, height] = image.resolution();
                 let png = tokio::task::spawn_blocking(move || png(&image)).await??;
-                let small = png.len() as u64 <= MAX_PHOTO;
+                let small =
+                    png.len() as u64 <= MAX_PHOTO && fits_photo(width as u32, height as u32);
                 let (size, name) = (png.len(), "picture.png".into());
                 let file = client.upload_stream(&mut &png[..], size, name).await?;
                 input = if small {
@@ -1044,8 +1160,37 @@ async fn try_deliver(
 
 fn is_photo(path: &Path) -> bool {
     let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+    let size = || {
+        let reader = image::ImageReader::open(path).ok()?;
+        reader.with_guessed_format().ok()?.into_dimensions().ok()
+    };
     ["jpg", "jpeg", "png"].iter().any(|e| extension == *e)
         && fs::metadata(path).is_ok_and(|m| m.len() <= MAX_PHOTO)
+        && size().is_some_and(|(width, height)| fits_photo(width, height))
+}
+
+/// Telegram refuses photos that are very big, long or thin.
+fn fits_photo(width: u32, height: u32) -> bool {
+    width.saturating_add(height) <= 10_000
+        && width.max(height) <= width.min(height).saturating_mul(20)
+}
+
+/// Telegram's ticket to a file runs out after some hours, the message fetched again has a new one.
+/// `None` if the download failed for another reason.
+async fn fresh(
+    client: &Client,
+    ui: &Ui,
+    peer: PeerRef,
+    id: i32,
+    error: &impl ToString,
+) -> Option<Msg> {
+    if !error.to_string().contains("FILE_REFERENCE") {
+        return None;
+    }
+    let found = client.get_messages_by_id(peer, &[id]).await.ok()?;
+    let msg = to_msg(found.first()?.as_ref()?);
+    ui.send(Event::Edited(peer.id, msg.clone()));
+    Some(msg)
 }
 
 async fn refresh(client: &Client, ui: &Ui, peer: PeerRef, id: i32) -> Result<(), InvocationError> {
@@ -1186,6 +1331,15 @@ async fn raw_page(
     Ok(messages.into_iter().flatten().collect())
 }
 
+/// What a reply shows of the message it answers.
+fn quoted(original: &Message) -> String {
+    match original.raw {
+        // All that is left of a deleted one.
+        tl::enums::Message::Empty(_) => "Deleted message".into(),
+        _ => to_msg(original).snippet(),
+    }
+}
+
 /// Adds what the replies on this page answer to.
 async fn page(
     client: &Client,
@@ -1201,7 +1355,7 @@ async fn page(
     missing.dedup();
     if !missing.is_empty() {
         for message in client.get_messages_by_id(peer, &missing).await? {
-            snippets.extend(message.map(|m| (m.id(), to_msg(&m).snippet())));
+            snippets.extend(message.map(|m| (m.id(), quoted(&m))));
         }
     }
     for (msg, message) in page.iter_mut().zip(messages) {
@@ -1386,6 +1540,7 @@ fn folder(filter: &tl::enums::DialogFilter, me: PeerId) -> Option<Folder> {
         Filter::Filter(f) => {
             let TextWithEntities::Entities(title) = &f.title;
             Folder {
+                id: f.id,
                 name: title.text.clone(),
                 include: [ids(&f.pinned_peers), ids(&f.include_peers)].concat(),
                 exclude: ids(&f.exclude_peers),
@@ -1402,6 +1557,7 @@ fn folder(filter: &tl::enums::DialogFilter, me: PeerId) -> Option<Folder> {
         Filter::Chatlist(f) => {
             let TextWithEntities::Entities(title) = &f.title;
             Folder {
+                id: f.id,
                 name: title.text.clone(),
                 include: [ids(&f.pinned_peers), ids(&f.include_peers)].concat(),
                 ..Default::default()
@@ -1540,8 +1696,12 @@ async fn on_message(message: &Message, ui: &Ui) {
     };
     let mut msg = to_msg(message);
     if let Some(id) = replies_to(message) {
-        let original = message.get_reply().await.ok().flatten();
-        let snippet = original.map_or("Deleted message".into(), |m| to_msg(&m).snippet());
+        let snippet = match message.get_reply().await {
+            Ok(Some(original)) => quoted(&original),
+            Ok(None) => "Deleted message".into(),
+            // It may well exist, we just couldn't get it.
+            Err(_) => "Message".into(),
+        };
         msg.quote = Some((id, snippet));
     }
     let chat = Chat {
@@ -1630,7 +1790,9 @@ fn to_msg(message: &Message) -> Msg {
                 "Voice message".into()
             } else {
                 kind = Kind::File;
-                let what = if d.is_animated() { "GIF" } else { &name };
+                // Only for what really is one, the name shows what saving it would give.
+                let gif = d.is_animated() && mime == "video/mp4";
+                let what = if gif { "GIF" } else { &name };
                 format!("{what} ({megabytes:.1} MB)")
             }
         }
@@ -1690,12 +1852,25 @@ fn to_msg(message: &Message) -> Msg {
             tl::enums::Message::Message(m) => m.reactions.as_ref().map_or(vec![], reactions),
             _ => vec![],
         },
-        time: message
-            .date()
-            .to_zoned(TimeZone::system())
-            .strftime("%d %b %H:%M")
-            .to_string(),
+        min_reactions: matches!(
+            &message.raw,
+            tl::enums::Message::Message(m)
+                if matches!(&m.reactions, Some(tl::enums::MessageReactions::Reactions(r)) if r.min)
+        ),
+        time: stamp(
+            &message.date().to_zoned(TimeZone::system()),
+            jiff::Zoned::now().year(),
+        ),
     }
+}
+
+/// When a message was sent, with the year only if it isn't this one.
+fn stamp(date: &jiff::Zoned, this_year: i16) -> String {
+    let format = match date.year() == this_year {
+        true => "%d %b %H:%M",
+        false => "%d %b %Y %H:%M",
+    };
+    date.strftime(format).to_string()
 }
 
 fn voice_seconds(document: &Document) -> Option<i32> {
@@ -1731,6 +1906,7 @@ fn to_poll(raw: &grammers_client::media::Poll) -> Poll {
         closed: raw.raw.closed,
         public: raw.raw.public_voters,
         can_undo: !raw.raw.quiz && !raw.raw.revoting_disabled,
+        min: raw.raw_results.min,
     };
     poll.update(&raw.raw_results);
     poll
@@ -1963,5 +2139,57 @@ mod tests {
         bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
         let error = decode(&bomb, LARGE).unwrap_err().to_string();
         assert!(error.to_lowercase().contains("limit"), "{error}");
+    }
+
+    #[test]
+    fn saving_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("feathergram-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "a.txt"), dir.join("a.txt"));
+        fs::write(dir.join("a.txt"), "").unwrap();
+        assert_eq!(free_path(&dir, "a.txt"), dir.join("a (2).txt"));
+        fs::write(dir.join("a (2).txt"), "").unwrap();
+        assert_eq!(free_path(&dir, "a.txt"), dir.join("a (3).txt"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_pictures_go_as_files() {
+        assert!(fits_photo(5000, 5000) && fits_photo(2000, 100));
+        assert!(!fits_photo(5001, 5000), "too big");
+        assert!(!fits_photo(2001, 100) && !fits_photo(100, 2001), "too thin");
+        assert!(!fits_photo(0, 1) && !fits_photo(u32::MAX, u32::MAX));
+
+        let path = std::env::temp_dir().join(format!("feathergram-{}.png", std::process::id()));
+        let save = |size| {
+            let image = ColorImage::filled(size, Color32::WHITE);
+            fs::write(&path, png(&image).unwrap()).unwrap();
+        };
+        save([30, 20]);
+        assert!(is_photo(&path));
+        save([20, 900]);
+        assert!(!is_photo(&path));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn times_name_other_years() {
+        let date: jiff::Zoned = "2024-03-12T14:02:00+00:00[UTC]".parse().unwrap();
+        assert_eq!(stamp(&date, 2024), "12 Mar 14:02");
+        assert_eq!(stamp(&date, 2026), "12 Mar 2024 14:02");
+    }
+
+    #[test]
+    fn only_an_ended_login_counts_as_revoked() {
+        let answer = |code, name: &str| {
+            InvocationError::Rpc(grammers_client::sender::RpcError {
+                code,
+                name: name.into(),
+                value: None,
+                caused_by: None,
+            })
+        };
+        assert!(revoked(&answer(401, "SESSION_REVOKED")));
+        assert!(!revoked(&answer(420, "FLOOD_WAIT")));
     }
 }

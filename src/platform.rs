@@ -93,6 +93,14 @@ mod windows {
         }
     }
 
+    /// For when there is no window to say it in.
+    pub fn alert(text: &str) {
+        rfd::MessageDialog::new()
+            .set_title("Feathergram")
+            .set_description(text)
+            .show();
+    }
+
     pub fn show_in_folder(path: &Path) {
         // Explorer wants the quotes around the path only.
         let argument = format!("/select,\"{}\"", path.display());
@@ -120,6 +128,11 @@ mod windows {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Close);
         ctx.request_repaint();
+    }
+
+    /// Takes a "Quit" back, closing the window hides it again.
+    pub fn stay() {
+        QUIT.store(false, Ordering::Relaxed);
     }
 
     pub fn tray(ctx: &Context, (rgba, size): (Vec<u8>, u32)) -> Option<TrayIcon> {
@@ -281,6 +294,10 @@ mod other {
         Ok(bytes.to_vec())
     }
 
+    pub fn alert(text: &str) {
+        eprintln!("{text}");
+    }
+
     pub fn show_in_folder(path: &Path) {
         let program = if cfg!(target_os = "macos") {
             "open"
@@ -301,6 +318,8 @@ mod other {
     pub fn quit(ctx: &Context) {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
+
+    pub fn stay() {}
 
     pub fn register_notifications() {}
 
