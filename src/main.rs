@@ -44,8 +44,6 @@ struct Account {
     default_mute: HashMap<Scope, i32>,
     threads: HashMap<PeerId, Thread>,
     open: Option<(PeerRef, String)>,
-    /// The list of names is open instead of the slim bar.
-    finding: bool,
     filter: String,
     people: Vec<Chat>,
     searching: bool,
@@ -129,7 +127,6 @@ impl Account {
     }
 
     fn stop_finding(&mut self) {
-        self.finding = false;
         self.filter.clear();
         self.people.clear();
     }
@@ -431,7 +428,9 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default().with_icon(window_icon),
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(window_icon)
+            .with_min_inner_size([500.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(

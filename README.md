@@ -4,8 +4,6 @@ A small, fast Telegram client for the desktop, written in Rust. It is one 10 MB 
 
 This is an unofficial app. It is not made or endorsed by Telegram.
 
-![The chat window, with made-up chats](docs/screenshot.png)
-
 ## Compared with Telegram Desktop
 
 Measured on one Windows 11 PC against Telegram Desktop 7.5.4. Both were signed in and showing their start screen.

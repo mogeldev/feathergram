@@ -178,7 +178,6 @@ impl Driver {
     fn with_chat(messages: Vec<Msg>) -> Self {
         let mut d = Driver::new();
         d.apply(Event::Chats(vec![chat(1, 100, 0), chat(2, 50, 0)], true));
-        d.key(Key::K, Modifiers::COMMAND);
         d.click("chat1");
         d.apply(Event::History {
             peer: user(1).id,
@@ -344,7 +343,7 @@ fn open_type_and_send() {
     d.apply(Event::Chats(vec![chat(1, 100, 3)], true));
     d.frame(vec![]);
     d.find("3");
-    d.click("C");
+    d.click("chat1");
     let sent = d.sent();
     assert!(matches!(
         sent[..],
@@ -415,7 +414,6 @@ fn reply_edit_react_and_delete() {
 fn search_people_and_messages() {
     let mut d = Driver::with_chat(vec![msg(1, "hello")]);
     d.key(Key::K, Modifiers::COMMAND);
-    d.click("Find a chat or person");
     d.type_text("CHAT2");
     d.frame(vec![]);
     d.find("chat2");
@@ -428,7 +426,12 @@ fn search_people_and_messages() {
     d.click("New Person @new");
     assert!(matches!(&d.sent()[..], [Cmd::Load { peer, .. }] if *peer == user(9)));
 
-    assert!(!d.app.account.finding, "the names close again");
+    d.frame(vec![]);
+    d.find("chat1");
+    d.key(Key::K, Modifiers::COMMAND);
+    d.type_text("nobody");
+    d.key(Key::Escape, Modifiers::NONE);
+    assert!(d.app.account.filter.is_empty(), "all chats are back");
 
     d.click_icon("Search in this chat (Ctrl+F)");
     assert!(
@@ -491,12 +494,6 @@ fn idle_costs_nothing() {
         d.frame(vec![]);
         assert!(!d.repaint_in.is_zero());
     }
-}
-
-#[test]
-fn circles_show_initials() {
-    let initials = ["Anna Müller", "rust", "日本語チャット", "Мама 🎄", "🎄", ""].map(ui::initials);
-    assert_eq!(initials, ["AM", "R", "日", "М", "🎄", ""]);
 }
 
 #[test]

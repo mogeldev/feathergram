@@ -16,8 +16,7 @@ The API key tells Telegram which app is connecting. Every app needs one, and the
 
 | To do this | Do that |
 |---|---|
-| See the names of your chats | Hover over a circle, or click the magnifier at the top left (Ctrl+K) |
-| Find a chat | Click the same magnifier and type; Esc closes the list |
+| Find a chat | Type in the box at the top left (Ctrl+K); Esc shows all chats again |
 | Find a new person | Type a name or @username there and press Enter |
 | Search in a chat | Click the magnifier at the top right (Ctrl+F) |
 | Send a message | Press Enter or click the arrow; Shift+Enter starts a new line |

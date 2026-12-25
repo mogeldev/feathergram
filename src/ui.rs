@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use eframe::egui::emath::GuiRounding;
-use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key,
@@ -24,30 +24,6 @@ const BUBBLE: Color32 = Color32::from_rgb(0x3C, 0x34, 0x89);
 const ACCENT: Color32 = Color32::from_rgb(0xAF, 0xA9, 0xEC);
 const TEXT: Color32 = Color32::from_rgb(0xE6, 0xE4, 0xF0);
 const WEAK: Color32 = Color32::from_rgb(0xA5, 0xA1, 0xBA);
-/// Background and text of the circles that stand for chats.
-const CIRCLES: [(Color32, Color32); 6] = [
-    (Color32::from_rgb(0x7F, 0x77, 0xDD), RAIL),
-    (
-        Color32::from_rgb(0x71, 0x2B, 0x13),
-        Color32::from_rgb(0xF5, 0xC4, 0xB3),
-    ),
-    (
-        Color32::from_rgb(0x08, 0x50, 0x41),
-        Color32::from_rgb(0x9F, 0xE1, 0xCB),
-    ),
-    (
-        Color32::from_rgb(0x63, 0x38, 0x06),
-        Color32::from_rgb(0xFA, 0xC7, 0x75),
-    ),
-    (
-        Color32::from_rgb(0x72, 0x24, 0x3E),
-        Color32::from_rgb(0xF4, 0xC0, 0xD1),
-    ),
-    (
-        Color32::from_rgb(0x0C, 0x44, 0x7C),
-        Color32::from_rgb(0xB5, 0xD4, 0xF4),
-    ),
-];
 
 const EMOJI: [&str; 8] = ["👍", "❤", "🔥", "🎉", "😂", "😮", "😢", "👎"];
 
@@ -226,71 +202,52 @@ impl App {
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui) {
+        const ROW: f32 = 34.0;
         let find = Id::unique("find");
         let account = &mut self.account;
         let mut clicked = None;
         let mut cmd = None;
-        let mut start = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
-        if account.finding && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+            ui.memory_mut(|m| m.request_focus(find));
+        }
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
             account.stop_finding();
         }
-        let wide = account.finding;
         let frame = Frame::new()
             .fill(RAIL)
             .inner_margin(Margin::symmetric(6, 10));
-        let panel = Panel::left("chats")
-            .resizable(false)
-            .show_separator_line(false);
-        let panel = panel.exact_size(if wide { 280.0 } else { 64.0 });
+        let panel = Panel::left("chats").show_separator_line(false);
+        let panel = panel.default_size(220.0);
         panel.frame(frame).show(ui, |ui| {
             let menu = Panel::bottom("menu").show_separator_line(false);
             menu.frame(Frame::NONE).show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    let button = icon_button(ui, Icon::Menu, "Menu");
-                    Popup::menu(&button).show(|ui| {
-                        if ui.button("Log out").clicked() {
-                            let question =
-                                "Log out on this computer? You will need your phone to log in again.";
-                            self.confirm = Some((question, "Log out", Cmd::LogOut));
-                        }
-                        if ui.button("Quit").clicked() {
-                            platform::quit(ui.ctx());
-                        }
-                    });
+                ui.add_space(6.0);
+                let button = icon_button(ui, Icon::Menu, "Menu");
+                Popup::menu(&button).show(|ui| {
+                    if ui.button("Log out").clicked() {
+                        let question =
+                            "Log out on this computer? You will need your phone to log in again.";
+                        self.confirm = Some((question, "Log out", Cmd::LogOut));
+                    }
+                    if ui.button("Quit").clicked() {
+                        platform::quit(ui.ctx());
+                    }
                 });
             });
-            if wide {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, Icon::Close, "Close").clicked() {
-                            account.stop_finding();
-                        }
-                        let edit = ui.add(
-                            TextEdit::singleline(&mut account.filter)
-                                .id(find)
-                                .hint_text("Find a chat or person")
-                                .margin(Margin::symmetric(10, 6))
-                                .desired_width(f32::INFINITY),
-                        );
-                        if edit.changed() {
-                            account.people.clear();
-                        }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                        if edit.lost_focus() && enter && !account.filter.trim().is_empty() {
-                            cmd = Some(Cmd::FindPeople(account.filter.trim().into()));
-                        }
-                    });
-                });
-                if !account.filter.trim().is_empty()
-                    && ui.button("Search all of Telegram").clicked()
-                {
-                    cmd = Some(Cmd::FindPeople(account.filter.trim().into()));
-                }
-            } else {
-                ui.vertical_centered(|ui| {
-                    start |= icon_button(ui, Icon::Search, "Find a chat or person (Ctrl+K)").clicked();
-                });
+            let edit = ui.add(
+                TextEdit::singleline(&mut account.filter)
+                    .id(find)
+                    .hint_text("Find a chat or person")
+                    .margin(Margin::symmetric(10, 6))
+                    .desired_width(f32::INFINITY),
+            );
+            if edit.changed() {
+                account.people.clear();
+            }
+            let searching = !account.filter.trim().is_empty();
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if searching && (ui.button("Search all of Telegram").clicked() || enter) {
+                cmd = Some(Cmd::FindPeople(account.filter.trim().into()));
             }
             ui.add_space(6.0);
 
@@ -300,20 +257,23 @@ impl App {
             let new = |p: &&Chat| !account.chats.iter().any(|c| c.peer.id == p.peer.id);
             rows.extend(account.people.iter().filter(new));
             let open = account.open.as_ref().map(|(peer, _)| peer.id);
-            ui.spacing_mut().item_spacing.y = 0.0;
             let list = ScrollArea::vertical().auto_shrink(false);
             list.show_rows(ui, ROW, rows.len(), |ui, range| {
                 for chat in &rows[range] {
-                    if chat_row(ui, chat, open == Some(chat.peer.id), wide).clicked() {
+                    let unread = match chat.unread {
+                        0 => String::new(),
+                        n => n.to_string(),
+                    };
+                    let row = Button::selectable(open == Some(chat.peer.id), &chat.name)
+                        .right_text(RichText::new(unread).color(ACCENT))
+                        .truncate()
+                        .min_size(egui::vec2(ui.available_width(), ROW));
+                    if ui.add(row).clicked() {
                         clicked = Some((chat.peer, chat.name.clone()));
                     }
                 }
             });
         });
-        if start {
-            account.finding = true;
-            ui.memory_mut(|m| m.request_focus(find));
-        }
         if let Some(cmd) = cmd {
             self.send(cmd);
         }
@@ -592,7 +552,6 @@ impl App {
 
 enum Icon {
     Search,
-    Close,
     Menu,
     Attach,
     Send,
@@ -620,10 +579,6 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, name: &str) -> Response {
         Icon::Search => {
             painter.circle_stroke(rect.center() - Vec2::splat(1.5), 5.5, stroke);
             line(&[[2.5, 2.5], [7.0, 7.0]]);
-        }
-        Icon::Close => {
-            line(&[[-5.0, -5.0], [5.0, 5.0]]);
-            line(&[[-5.0, 5.0], [5.0, -5.0]]);
         }
         Icon::Menu => {
             for y in [-5.0, 0.0, 5.0] {
@@ -663,70 +618,6 @@ fn column<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     rect.max.x -= side;
     let builder = egui::UiBuilder::new().max_rect(rect);
     ui.scope_builder(builder, content).inner
-}
-
-pub fn initials(name: &str) -> String {
-    let words = name.split_whitespace();
-    let letters = words.filter_map(|word| word.chars().find(|c| c.is_alphanumeric()));
-    let initials: String = letters.take(2).flat_map(char::to_uppercase).collect();
-    match initials.is_empty() {
-        true => name.chars().take(1).collect(),
-        false => initials,
-    }
-}
-
-const ROW: f32 = 52.0;
-
-/// A circle with the initials, and the name next to it if there is room.
-fn chat_row(ui: &mut egui::Ui, chat: &Chat, open: bool, wide: bool) -> Response {
-    let size = egui::vec2(ui.available_width(), ROW);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| {
-        let label = match chat.unread {
-            0 => chat.name.clone(),
-            n => format!("{}, {n} unread", chat.name),
-        };
-        egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, open, label)
-    });
-    let painter = ui.painter();
-    if response.hovered() || (open && wide) {
-        painter.rect_filled(rect, 10, FIELD);
-    }
-    let center = rect.left_center() + egui::vec2(ROW / 2.0, 0.0);
-    let id = chat.peer.id.bare_id().unwrap_or(0);
-    let (fill, text) = CIRCLES[id.unsigned_abs() as usize % CIRCLES.len()];
-    painter.circle_filled(center, 19.0, fill);
-    if open || response.has_focus() {
-        painter.circle_stroke(center, 22.0, Stroke::new(2.0, ACCENT));
-    }
-    let (middle, font) = (Align2::CENTER_CENTER, FontId::proportional(14.0));
-    painter.text(center, middle, initials(&chat.name), font.clone(), text);
-    if chat.unread > 0 {
-        let count = match chat.unread {
-            100.. => "99+".into(),
-            n => n.to_string(),
-        };
-        let count = painter.layout_no_wrap(count, FontId::proportional(11.0), RAIL);
-        let size = egui::vec2((count.size().x + 8.0).max(16.0), 16.0);
-        let badge = Rect::from_center_size(center + egui::vec2(15.0, -15.0), size);
-        // The outline separates it from the circle.
-        painter.rect_filled(badge.expand(2.0), 10, RAIL);
-        painter.rect_filled(badge, 8, ACCENT);
-        painter.galley(badge.center() - count.size() / 2.0, count, RAIL);
-    }
-    if !wide {
-        return response.on_hover_text(&chat.name);
-    }
-    let left = rect.left() + ROW + 4.0;
-    let mut name = LayoutJob::simple_singleline(chat.name.clone(), font, TEXT);
-    name.wrap = TextWrapping::truncate_at_width(rect.right() - 8.0 - left);
-    let name = painter.layout_job(name);
-    painter.galley(
-        egui::pos2(left, rect.center().y - name.size().y / 2.0),
-        name,
-        TEXT,
-    );
-    response
 }
 
 /// Always dark on white with a four module margin, scanners need both.
