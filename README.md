@@ -1,5 +1,7 @@
 # Feathergram
 
+[![Build Status](https://github.com/mogeldev/feathergram/actions/workflows/build.yml/badge.svg)](https://github.com/mogeldev/feathergram/actions/workflows/build.yml)
+
 A small, fast Telegram client for the desktop, written in Rust. It is one 11 MB program with no installer, no browser engine and almost no CPU use when idle.
 
 This is an unofficial app. It is not made or endorsed by Telegram.
